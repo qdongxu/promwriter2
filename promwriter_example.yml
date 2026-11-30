@@ -1,0 +1,197 @@
+# =============================================================================
+# promwriter 配置样例
+#
+# 用法：promwriter -config.file promwriter.yml（默认即当前目录 promwriter.yml）
+# 语义：只支持 Remote Write 2.0（RW2-only，无 v1 降级）；推送失败允许有损
+#       丢弃（无落盘、无 WAL）。
+# 字段：scrape_configs 与 Prometheus 原生完全同构（全部 SD / 认证 / TLS /
+#       限额）；relabel_configs 与 metric_relabel_configs 为 VM 扩展语法
+#       （if 表达式、多行 regex、replace_all/uppercase 等增强 action）。
+# 完整设计见 docs/design.md；本文件可直接被 promwriter 加载（改 URL 即可跑）。
+# =============================================================================
+
+# ---------------------------------------------------------------------------
+# 全局默认（scrape_configs 中未覆盖时生效）
+# ---------------------------------------------------------------------------
+global:
+  scrape_interval: 1m        # 默认 1m：抓取周期
+  scrape_timeout: 10s        # 默认 10s：单次抓取超时（含下载+解析，超时整次失败）
+
+  # 追加到所有序列的标签（系列已有同名标签时保留系列原值，不覆盖）
+  external_labels:
+    monitor: promwriter
+    env: prod
+
+# ---------------------------------------------------------------------------
+# 抓取任务
+# ---------------------------------------------------------------------------
+scrape_configs:
+  # ---- 一个可以直接跑的静态目标任务 ----
+  - job_name: node                      # 必填，全局唯一
+
+    static_configs:
+      - targets:
+          - localhost:9100              # node_exporter
+          - localhost:9101
+        labels:                         # 附加到这组目标的静态标签
+          cluster: main
+
+    # ---- 常用字段（注释值即默认值，按需打开修改）----
+    # scrape_interval: 1m               # 覆盖 global
+    # scrape_timeout: 10s               # 不得超过 scrape_interval
+    # metrics_path: /metrics
+    # scheme: http
+    # honor_labels: false               # true=保留暴露侧标签，job/instance 等仅补缺
+    # honor_timestamps: true            # false=忽略暴露侧时间戳，改用抓取时刻
+    # track_timestamps_staleness: false # true=显式时间戳系列也参与 staleness 标记
+    # enable_compression: true          # Accept-Encoding: gzip
+    # body_size_limit: 0                # 0=不限制；单位字节（按解压后计数）
+    # sample_limit: 0                   # 单次抓取样本数上限，超限整次失败
+    # label_limit: 0                    # 每系列标签数上限
+    # label_name_length_limit: 0
+    # label_value_length_limit: 0
+    # params:                           # 附到抓取 URL 的查询参数
+    #   collect:
+    #     - cpu
+    #     - mem
+
+    # ---- 认证 / TLS（与 Prometheus 完全同款字段）----
+    # basic_auth:
+    #   username: user
+    #   password: pass                  # password_file 更安全
+    # bearer_token_file: /path/to/token
+    # authorization:
+    #   type: Bearer
+    #   credentials_file: /path/to/creds
+    # tls_config:
+    #   ca_file: /path/to/ca.crt
+    #   server_name: exporter.example.com
+    #   insecure_skip_verify: false
+
+    # ---- VM 扩展 target relabel（作用于目标标签；规则结果为空 = 丢弃整个目标）----
+    relabel_configs:
+      # 经典：按标签值过滤目标（不匹配的目标整个丢弃）
+      - action: keep
+        source_labels: [cluster]
+        regex: main
+
+      # VM 扩展 replace_all：对 source_labels 拼接值替换 regex 的全部出现处
+      # （经典 replace 只替换首个匹配）
+      - action: replace_all
+        source_labels: [instance]
+        regex: localhost
+        replacement: node
+        target_label: instance
+
+      # VM 扩展 uppercase：source_labels 拼接值转大写写入 target_label
+      - action: uppercase
+        source_labels: [cluster]
+        target_label: cluster_upper
+
+      # VM 扩展：多行 regex——数组元素自动按 "|" 合并成一个 OR
+      # - action: drop
+      #   source_labels: [cluster]
+      #   regex:
+      #     - canary
+      #     - test
+
+    # ---- VM 扩展 metric relabel（作用于每个样本的标签；空结果 = 丢弃该样本）----
+    metric_relabel_configs:
+      # 经典+多行 regex：丢弃噪音指标，保护带宽与远端存储
+      - action: drop
+        source_labels: [__name__]
+        regex:
+          - go_gc_duration_seconds.*
+          - go_memstats_.*
+          - process_.*
+
+      # VM 扩展 if：仅对匹配该过滤器的系列应用本条规则
+      - if: '{__name__=~"node_cpu_seconds_total"}'
+        action: replace
+        target_label: team
+        replacement: infra
+
+      # VM 扩展 keep_if_contains：target_label 的值包含 source_labels 的全部
+      # 值才保留（典型场景：Consul tags 过滤）
+      # - action: keep_if_contains
+      #   target_label: __meta_consul_tags
+      #   source_labels:
+      #     - __meta_required_tag1
+
+  # ---- Kubernetes 场景（整段注释即不启用；SD 语法与 prom 原生一致）----
+  # - job_name: kubernetes-pods
+  #   kubernetes_sd_configs:
+  #     - role: pod
+  #   relabel_configs:
+  #     - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_scrape]
+  #       action: keep
+  #       regex: "true"
+  #     - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_metrics_path]
+  #       action: replace
+  #       target_label: __metrics_path__
+  #       regex: (.+)
+  #     - source_labels: [__address__, __meta_kubernetes_pod_annotation_prometheus_io_port]
+  #       action: replace
+  #       regex: ([^:]+)(?::\d+)?;(\d+)
+  #       replacement: $1:$2
+  #       target_label: __address__
+  #     - action: labelmap
+  #       regex: __meta_kubernetes_pod_label_(.+)
+
+# ---------------------------------------------------------------------------
+# 推送（RW2-only；单目标；失败有损丢弃，不落盘）
+# ---------------------------------------------------------------------------
+remote_write:
+  url: http://prometheus:9090/api/v1/write    # 必填；接收端需开启
+                                              # --web.enable-remote-write-receiver
+
+  # ---- 认证（以下四选一，互斥；语义与 Prometheus 相同）----
+  # bearer_token: TOKEN               # 建议用文件形式避免明文
+  # bearer_token_file: /etc/promwriter/token
+  # basic_auth:
+  #   username: user
+  #   password_file: /etc/promwriter/pass
+  # authorization:
+  #   type: Bearer
+  #   credentials_file: /etc/promwriter/creds
+  # 说明：不做 mTLS——https 接收端按系统 CA 校验。
+
+  # 自定义请求头。四个保留头禁止设置：Content-Type / Content-Encoding /
+  # X-Prometheus-Remote-Write-Version / User-Agent；配置了 auth 时也不得
+  # 手写 Authorization。
+  # headers:
+  #   X-Tenant: team-a
+
+  # ---- 调优（注释值即默认值，按需修改）----
+  # timeout: 30s              # 单次 POST 尝试超时
+  # shards: 4                 # 并发推送 worker 数（同时在途请求上限）
+  # queue:
+  #   capacity: 10000         # 每 shard 内存队列容量（元素=series：一组标签+
+  #                            # 该轮抓取中它的样本）；满则丢最老的给新的腾位，
+  #                            # 队列里永远是最新的数据
+  # batch:
+  #   samples: 2000           # 每请求样本数阈值
+  #   bytes: 4194304          # 每请求未压缩字节阈值（4MiB）
+  #   flush_interval: 5s      # 非空批次最长等待
+  #   flush_jitter: 1s        # 每 shard 随机错开防共振（不得超过 flush_interval）
+  # retry:
+  #   attempts: 3             # 总尝试次数（含首次）
+  #   min_backoff: 30ms       # 5xx/网络错误的指数退避起点
+  #   max_backoff: 5s         # 退避封顶
+  #   probe_interval: 2s      # 熔断打开期间的探测周期（见下方速查）
+  # flush_on_shutdown: 15s    # 优雅停机时的最后冲刷窗口
+
+# ---------------------------------------------------------------------------
+# 附：错误恢复与可观测性速查
+#   抓取失败       → up=0，下一轮自动重试（promwriter_scrape_errors_total{job,reason}）
+#   接收端 5xx/断网 → 指数退避重试；429 尊重 Retry-After；4xx 直接丢弃
+#   推送持续失败   → 熔断打开：不再积压，清空队列快速丢弃（fail fast），每
+#                    probe_interval 用最新数据探测一次远端，成功即恢复发送。
+#                    中断期间数据丢失是有损设计的一部分——恢复后从最新数据接上，
+#                    不重放注定被拒（out of order）的历史
+#   队列满/重试耗尽 → 丢弃并计数 promwriter_dropped_samples_total{reason=...}
+#                    reason ∈ {queue_full, breaker_open, non_retryable,
+#                    out_of_order, duplicate, retries_exhausted, scrape_rollback}
+#   热加载         → SIGHUP 或 POST /-/reload；新配置校验失败时旧管线原样继续
+#   自观测         → -http.listen（默认 :9199）的 /metrics、/-/healthy、/-/ready
+# =============================================================================

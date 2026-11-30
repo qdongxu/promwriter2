@@ -36,3 +36,5 @@ dist/
 # Editor/IDE
 # .idea/
 # .vscode/
+*.swp
+*.swo

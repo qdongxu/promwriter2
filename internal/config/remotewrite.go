@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/prometheus/common/config"
 	"github.com/prometheus/common/model"
 )
 
@@ -24,6 +25,14 @@ type RemoteWriteConfig struct {
 	// URL of the remote write receiver endpoint (e.g. http://prom:9090/api/v1/write).
 	URL     string            `yaml:"url"`
 	Headers map[string]string `yaml:"headers,omitempty"`
+
+	// Authentication to the receiver. Same semantics as the Prometheus
+	// http client config (mutual exclusion, file support). mTLS is not
+	// supported by decision: https URLs verify against the system roots.
+	BearerToken     config.Secret        `yaml:"bearer_token,omitempty"`
+	BearerTokenFile string               `yaml:"bearer_token_file,omitempty"`
+	BasicAuth       *config.BasicAuth    `yaml:"basic_auth,omitempty"`
+	Authorization   *config.Authorization `yaml:"authorization,omitempty"`
 
 	// Timeout is the per-attempt HTTP timeout. Default 30s.
 	Timeout model.Duration `yaml:"timeout,omitempty"`
@@ -78,6 +87,11 @@ type RetryConfig struct {
 	MinBackoff model.Duration `yaml:"min_backoff,omitempty"`
 	// MaxBackoff caps the exponential backoff. Default 5s.
 	MaxBackoff model.Duration `yaml:"max_backoff,omitempty"`
+	// ProbeInterval is how often a shard probes the remote while the
+	// circuit breaker is open (delivery failing persistently): queued data
+	// is dropped instead of accumulating, and a probe flush of fresh data
+	// detects recovery. Default 2s.
+	ProbeInterval model.Duration `yaml:"probe_interval,omitempty"`
 }
 
 func (c *RemoteWriteConfig) applyDefaults() {
@@ -111,6 +125,9 @@ func (c *RemoteWriteConfig) applyDefaults() {
 	if c.Retry.MaxBackoff <= 0 {
 		c.Retry.MaxBackoff = model.Duration(5 * time.Second)
 	}
+	if c.Retry.ProbeInterval <= 0 {
+		c.Retry.ProbeInterval = model.Duration(2 * time.Second)
+	}
 	if c.FlushOnShutdown <= 0 {
 		c.FlushOnShutdown = model.Duration(15 * time.Second)
 	}
@@ -134,6 +151,20 @@ func (c *RemoteWriteConfig) validate() error {
 		if _, ok := reservedHeaders[strings.ToLower(name)]; ok {
 			return fmt.Errorf("remote_write.headers: %q is a reserved header set by promwriter itself", name)
 		}
+		if strings.EqualFold(name, "authorization") && c.hasAuth() {
+			return fmt.Errorf("remote_write.headers: cannot set %q together with the auth options (bearer_token/bearer_token_file/basic_auth/authorization)", name)
+		}
+	}
+	// Auth mutual-exclusion rules: reuse the reference validation so the
+	// semantics stay identical to the Prometheus http client config.
+	hc := config.HTTPClientConfig{
+		BearerToken:     c.BearerToken,
+		BearerTokenFile: c.BearerTokenFile,
+		BasicAuth:       c.BasicAuth,
+		Authorization:   c.Authorization,
+	}
+	if err := hc.Validate(); err != nil {
+		return fmt.Errorf("remote_write auth: %w", err)
 	}
 	if c.Timeout <= 0 {
 		return fmt.Errorf("remote_write.timeout must be positive")
@@ -157,4 +188,10 @@ func (c *RemoteWriteConfig) validate() error {
 		return fmt.Errorf("remote_write.retry.min_backoff must not exceed max_backoff")
 	}
 	return nil
+}
+
+// hasAuth reports whether any auth option is configured.
+func (c *RemoteWriteConfig) hasAuth() bool {
+	return len(c.BearerToken) > 0 || c.BearerTokenFile != "" ||
+		c.BasicAuth != nil || c.Authorization != nil
 }

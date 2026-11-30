@@ -12,8 +12,8 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
-
 
 	"promwriter/internal/observation"
 )
@@ -80,16 +80,18 @@ func NewClient(url string, headers map[string]string, timeout time.Duration, att
 }
 
 // Send delivers one request body, retrying per the retry matrix. It returns
-// nil unless the context is done; dropped batches are counted and logged
-// (promwriter is lossy by design).
-func (c *Client) Send(ctx context.Context, body []byte, samples int) error {
+// ok=true only when the remote acknowledged the request with 2xx. Dropped
+// batches are counted and logged (promwriter is lossy by design); err is
+// non-nil only when the context is done. Callers use ok to drive the shard
+// circuit breaker (persistent delivery failure → stop batching, probe).
+func (c *Client) Send(ctx context.Context, body []byte, samples int) (bool, error) {
 	for attempt := 0; attempt < c.attempts; attempt++ {
 		if attempt > 0 {
 			backoff := c.backoff(attempt)
 			select {
 			case <-time.After(backoff):
 			case <-ctx.Done():
-				return ctx.Err()
+				return false, ctx.Err()
 			}
 		}
 
@@ -97,7 +99,7 @@ func (c *Client) Send(ctx context.Context, body []byte, samples int) error {
 		req, err := http.NewRequestWithContext(actx, http.MethodPost, c.url, bytes.NewReader(body))
 		if err != nil {
 			cancel()
-			return fmt.Errorf("building request: %w", err)
+			return false, fmt.Errorf("building request: %w", err)
 		}
 		req.Header.Set("Content-Type", contentType)
 		req.Header.Set("Content-Encoding", "snappy")
@@ -111,12 +113,17 @@ func (c *Client) Send(ctx context.Context, body []byte, samples int) error {
 		cancel()
 		if err != nil {
 			if ctx.Err() != nil {
-				return ctx.Err()
+				return false, ctx.Err()
 			}
 			c.logger.Warn("remote write network error", "attempt", attempt+1, "error", err)
 			continue
 		}
-		// Drain a bounded amount of the body so the connection can be reused.
+		// On rejections, read a bounded body prefix for diagnostics, then
+		// drain the remainder so the connection can be reused.
+		var rejectBody []byte
+		if resp.StatusCode >= 400 && resp.StatusCode < 500 {
+			rejectBody, _ = io.ReadAll(io.LimitReader(resp.Body, 1<<10))
+		}
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
 		resp.Body.Close()
 
@@ -125,17 +132,19 @@ func (c *Client) Send(ctx context.Context, body []byte, samples int) error {
 			c.metrics.SentRequests.Inc()
 			c.metrics.SentSamples.Add(float64(samples))
 			c.metrics.SentBytes.Add(float64(len(body)))
-			return nil
+			return true, nil
 		case resp.StatusCode == http.StatusTooManyRequests:
 			if ra := parseRetryAfter(resp.Header.Get("Retry-After")); ra > 0 {
 				c.sleepOrDone(ctx, ra)
 			}
 			c.logger.Warn("remote write throttled (429)", "attempt", attempt+1, "retry_after", resp.Header.Get("Retry-After"))
 		case resp.StatusCode >= 400 && resp.StatusCode < 500:
-			c.metrics.DroppedSamples.WithLabelValues("non_retryable").Add(float64(samples))
+			reason := dropReason(rejectBody)
+			c.metrics.DroppedSamples.WithLabelValues(reason).Add(float64(samples))
 			c.logger.Error("remote write rejected; batch dropped",
-				"status", resp.StatusCode, "samples", samples)
-			return nil
+				"status", resp.StatusCode, "samples", samples, "reason", reason,
+				"detail", snippet(rejectBody))
+			return false, nil
 		default: // 5xx and anything else unusual
 			c.logger.Warn("remote write server error", "attempt", attempt+1, "status", resp.StatusCode)
 		}
@@ -144,7 +153,7 @@ func (c *Client) Send(ctx context.Context, body []byte, samples int) error {
 	c.metrics.DroppedSamples.WithLabelValues("retries_exhausted").Add(float64(samples))
 	c.logger.Error("remote write retries exhausted; batch dropped",
 		"url", c.url, "attempts", c.attempts, "samples", samples)
-	return nil
+	return false, nil
 }
 
 // backoff computes the exponential backoff with jitter for the given attempt
@@ -160,6 +169,33 @@ func (c *Client) backoff(attempt int) time.Duration {
 	}
 	f := 0.5 + c.rng.Float64()
 	return time.Duration(float64(b) * f)
+}
+
+// dropReason classifies a 4xx rejection body. Prometheus rejects out of
+// order and duplicate-timestamp samples with distinctive messages (when
+// head has moved past the submitted timestamp); telling them apart from
+// other client errors makes "why is my data missing" diagnosable from
+// promwriter_dropped_samples_total alone.
+func dropReason(body []byte) string {
+	b := strings.ToLower(string(body))
+	switch {
+	case strings.Contains(b, "out of order"):
+		return "out_of_order"
+	case strings.Contains(b, "duplicate sample"):
+		return "duplicate"
+	default:
+		return "non_retryable"
+	}
+}
+
+// snippet renders a bounded, single-line summary of a rejection body for
+// error logs.
+func snippet(body []byte) string {
+	s := strings.TrimSpace(strings.ReplaceAll(string(body), "\n", " "))
+	if len(s) > 200 {
+		s = s[:200] + "..."
+	}
+	return s
 }
 
 // sleepOrDone waits for d, or until the context is done.

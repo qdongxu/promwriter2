@@ -12,6 +12,7 @@ import (
 
 	"github.com/golang/snappy"
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/prometheus/model/labels"
 	writev2 "github.com/prometheus/prometheus/prompb/io/prometheus/write/v2"
@@ -61,9 +62,10 @@ func rwCfg(url string, mutate func(*config.RemoteWriteConfig)) *config.RemoteWri
 			FlushJitter:   model.Duration(1 * time.Second),
 		},
 		Retry: config.RetryConfig{
-			Attempts:   3,
-			MinBackoff: model.Duration(30 * time.Millisecond),
-			MaxBackoff: model.Duration(5 * time.Second),
+			Attempts:      3,
+			MinBackoff:    model.Duration(30 * time.Millisecond),
+			MaxBackoff:    model.Duration(5 * time.Second),
+			ProbeInterval: model.Duration(2 * time.Second),
 		},
 		FlushOnShutdown: model.Duration(15 * time.Second),
 	}
@@ -407,8 +409,8 @@ func TestClientRetriesOn5xx(t *testing.T) {
 		time.Duration(cfg.Retry.MinBackoff), time.Duration(cfg.Retry.MaxBackoff),
 		newTestMetrics(), testLogger())
 
-	if err := client.Send(context.Background(), []byte("body"), 1); err != nil {
-		t.Fatalf("Send after retries: %v", err)
+	if ok, err := client.Send(context.Background(), []byte("body"), 1); err != nil || !ok {
+		t.Fatalf("Send after retries: ok=%v err=%v, want ok=true nil", ok, err)
 	}
 	if cs.count() != 3 {
 		t.Errorf("requests = %d, want 3 (initial + 2 retries)", cs.count())
@@ -425,8 +427,8 @@ func TestClientNoRetryOn4xx(t *testing.T) {
 		time.Duration(cfg.Retry.MinBackoff), time.Duration(cfg.Retry.MaxBackoff),
 		newTestMetrics(), testLogger())
 
-	if err := client.Send(context.Background(), []byte("body"), 1); err != nil {
-		t.Fatalf("4xx must be dropped, not surfaced: %v", err)
+	if ok, err := client.Send(context.Background(), []byte("body"), 1); err != nil || ok {
+		t.Fatalf("4xx must be dropped (ok=false, nil err), got ok=%v err=%v", ok, err)
 	}
 	if cs.count() != 1 {
 		t.Errorf("requests = %d, want 1 (no retry on 4xx)", cs.count())
@@ -447,46 +449,174 @@ func TestClientRetriesExhaustedDrops(t *testing.T) {
 		time.Duration(cfg.Retry.MinBackoff), time.Duration(cfg.Retry.MaxBackoff),
 		newTestMetrics(), testLogger())
 
-	if err := client.Send(context.Background(), []byte("body"), 1); err != nil {
-		t.Fatalf("exhausted retries must drop (nil error), got %v", err)
+	if ok, err := client.Send(context.Background(), []byte("body"), 1); err != nil || ok {
+		t.Fatalf("exhausted retries must drop (ok=false, nil err), got ok=%v err=%v", ok, err)
 	}
 	if cs.count() != 2 {
 		t.Errorf("requests = %d, want 2", cs.count())
 	}
 }
 
-func TestSenderQueueOverflowDrops(t *testing.T) {
-	// A server that hangs: nothing is flushed, so the queue fills up.
+func TestShardQueueEvictsOldest(t *testing.T) {
+	// White-box, no worker: the queue is purely a buffer, so eviction is
+	// fully deterministic.
+	m := newTestMetrics()
+	cfg := rwCfg("http://unused.invalid", func(c *config.RemoteWriteConfig) {
+		c.Queue.Capacity = 4
+	})
+	sh := newShard(0, cfg, nil, m, testLogger())
+	for i := 0; i < 10; i++ {
+		if !sh.add(seriesOf("evict_metric", parser.Sample{Value: float64(i), Timestamp: int64(i)})) {
+			t.Fatalf("add %d: must be accepted (the new series is never the victim)", i)
+		}
+	}
+	if len(sh.queue) != 4 {
+		t.Fatalf("queue len = %d, want 4 (capacity)", len(sh.queue))
+	}
+	for want := 6; want <= 9; want++ {
+		got := <-sh.queue
+		if v := got.Samples[0].Value; v != float64(want) {
+			t.Errorf("queued value = %v, want %d (queue must hold the newest series)", v, want)
+		}
+	}
+	if n := testutil.ToFloat64(m.DroppedSamples.WithLabelValues("queue_full")); n != 6 {
+		t.Errorf("queue_full dropped = %v, want 6 (one sample per evicted series)", n)
+	}
+}
+
+func TestSenderBreakerDropsAndRecovers(t *testing.T) {
+	// Outage: the server captures the payload and hangs, so flushes fail
+	// until the shard circuit breaker opens (failures >= 2). While open,
+	// probes keep failing and their data is dropped (fail fast, no
+	// accumulation). When the outage ends, the next probe delivers fresh
+	// data and closes the breaker.
+	var mu sync.Mutex
+	var delivered []float64
 	block := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(io.LimitReader(r.Body, 1<<28))
+		if raw, err := snappy.Decode(nil, body); err == nil {
+			var req writev2.Request
+			if req.Unmarshal(raw) == nil {
+				mu.Lock()
+				for _, ts := range req.Timeseries {
+					for _, s := range ts.Samples {
+						delivered = append(delivered, s.Value)
+					}
+				}
+				mu.Unlock()
+			}
+		}
 		<-block
+		w.WriteHeader(http.StatusOK)
 	}))
 	defer srv.Close()
-	defer close(block)
 
 	cfg := rwCfg(srv.URL, func(c *config.RemoteWriteConfig) {
 		c.Shards = 1
-		c.Queue.Capacity = 16
-		c.Batch.Samples = 1 << 30 // never threshold-flush
+		c.Queue.Capacity = 8
+		c.Batch.Samples = 1 << 30 // no threshold flush
 		c.Batch.Bytes = 1 << 30
-		c.Retry.Attempts = 1
-		c.Timeout = model.Duration(10 * time.Second)
+		c.Batch.FlushInterval = model.Duration(10 * time.Millisecond)
+		c.Batch.FlushJitter = 0
+		c.Retry.Attempts = 1 // fail fast
+		c.Retry.MinBackoff = model.Duration(time.Millisecond)
+		c.Retry.MaxBackoff = model.Duration(5 * time.Millisecond)
+		c.Retry.ProbeInterval = model.Duration(50 * time.Millisecond)
+		c.Timeout = model.Duration(100 * time.Millisecond)
 	})
-	s, err := New(cfg, newTestMetrics(), testLogger())
+	m := newTestMetrics()
+	s, err := New(cfg, m, testLogger())
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
+	defer s.Close(context.Background())
 
-	// Fill the queue (capacity 16) plus one; the 18th Add must fail. All
-	// series hash to the same shard? No: different labels hash differently,
-	// but with 1 shard they share it.
-	accepted := 0
+	// During the outage the queue overflows (evict-oldest, never drop-new)
+	// while the worker is blocked in Send.
 	for i := 0; i < 40; i++ {
-		if s.Add(seriesOf("overflow_metric", parser.Sample{Value: float64(i), Timestamp: int64(i)})) {
-			accepted++
+		if !s.Add(seriesOf("breaker_metric", parser.Sample{Value: float64(i), Timestamp: int64(i)})) {
+			t.Fatalf("add %d: must be accepted (evict-oldest)", i)
 		}
+		time.Sleep(2 * time.Millisecond)
 	}
-	if accepted > 17 {
-		t.Errorf("accepted = %d, want <= 17 (capacity 16 + in-flight batch)", accepted)
+	if n := testutil.ToFloat64(m.DroppedSamples.WithLabelValues("queue_full")); n < 1 {
+		t.Errorf("queue_full dropped = %v, want >= 1 (queue must have overflowed)", n)
+	}
+
+	// Let two flushes fail so the breaker opens, then feed it more data:
+	// probes attempt it once (fail fast) and it is dropped — counted by
+	// the client as retries_exhausted — never hoarded.
+	time.Sleep(400 * time.Millisecond)
+	for i := 40; i < 45; i++ {
+		s.Add(seriesOf("breaker_metric", parser.Sample{Value: float64(i), Timestamp: int64(i)}))
+		time.Sleep(2 * time.Millisecond)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if n := testutil.ToFloat64(m.DroppedSamples.WithLabelValues("retries_exhausted")); n < 3 {
+		t.Errorf("retries_exhausted = %v, want >= 3 (two failed flushes + at least one failed probe; data during outage must be attempted once and dropped, not hoarded)", n)
+	}
+
+	// End the outage; fresh data must be delivered by a probe shortly
+	// after, closing the breaker.
+	close(block)
+	if !s.Add(seriesOf("breaker_metric", parser.Sample{Value: 100, Timestamp: 100})) {
+		t.Fatalf("post-recovery add must be accepted")
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		mu.Lock()
+		max := -1.0
+		for _, v := range delivered {
+			if v > max {
+				max = v
+			}
+		}
+		mu.Unlock()
+		if max >= 100 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("fresh data not delivered after recovery; max = %v, delivered = %v", max, delivered)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestClient4xxDropReasons(t *testing.T) {
+	// Prometheus rejects out-of-order and duplicate-timestamp samples with
+	// distinctive bodies; the drop counter must separate them from generic
+	// 4xx rejections so gaps are diagnosable.
+	cases := []struct {
+		name   string
+		body   string
+		reason string
+	}{
+		{"out_of_order", `{"status":"error","error":"out of order sample: 1700000000000"}`, "out_of_order"},
+		{"duplicate", `{"status":"error","error":"duplicate sample for timestamp 1700000000000"}`, "duplicate"},
+		{"other", "400 Bad Request: cannot decode body", "non_retryable"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				http.Error(w, tc.body, http.StatusBadRequest)
+			}))
+			defer srv.Close()
+
+			m := newTestMetrics()
+			c := NewClient(srv.URL, nil, 500*time.Millisecond, 1, 10*time.Millisecond, 50*time.Millisecond, m, testLogger())
+			if ok, err := c.Send(context.Background(), []byte("payload"), 7); err != nil || ok {
+				t.Fatalf("4xx must drop (ok=false, nil err), got ok=%v err=%v", ok, err)
+			}
+			if got := testutil.ToFloat64(m.DroppedSamples.WithLabelValues(tc.reason)); got != 7 {
+				t.Errorf("dropped{%s} = %v, want 7", tc.reason, got)
+			}
+			if tc.reason != "non_retryable" {
+				if got := testutil.ToFloat64(m.DroppedSamples.WithLabelValues("non_retryable")); got != 0 {
+					t.Errorf("dropped{non_retryable} = %v, want 0", got)
+				}
+			}
+		})
 	}
 }

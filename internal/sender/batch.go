@@ -74,6 +74,10 @@ func (b *Batcher) ShouldFlush() bool {
 // Empty reports whether the batcher holds nothing.
 func (b *Batcher) Empty() bool { return len(b.entries) == 0 }
 
+// SampleCount returns the number of samples and exemplars currently
+// batched (the drop counter unit).
+func (b *Batcher) SampleCount() int { return b.nSamples }
+
 // Reset drops all accumulated data.
 func (b *Batcher) Reset() {
 	b.entries = map[uint64][]*seriesEntry{}

@@ -1,6 +1,7 @@
 package config
 
 import (
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -341,5 +342,105 @@ remote_write:
 `))
 	if err == nil || !strings.Contains(err.Error(), "flush_jitter") {
 		t.Fatalf("err = %v, want flush_jitter > flush_interval error", err)
+	}
+}
+
+// TestExampleYAMLLoads keeps the shipped example config in sync with the
+// loader: it must parse, compile relabel rules and pass validation as-is.
+func TestExampleYAMLLoads(t *testing.T) {
+	b, err := os.ReadFile("../../promwriter_example.yml")
+	if err != nil {
+		t.Fatalf("reading example: %v", err)
+	}
+	cfg, err := LoadBytes(b)
+	if err != nil {
+		t.Fatalf("LoadBytes(example): %v", err)
+	}
+	if len(cfg.ScrapeConfigs) != 1 || cfg.ScrapeConfigs[0].JobName != "node" {
+		t.Fatalf("scrape jobs = %+v, want single job \"node\"", cfg.ScrapeConfigs)
+	}
+	sc := cfg.ScrapeConfigs[0]
+	if sc.ParsedRelabelConfigs == nil || sc.ParsedRelabelConfigs.Len() == 0 {
+		t.Fatal("example relabel_configs did not compile")
+	}
+	if sc.ParsedMetricRelabelConfigs == nil || sc.ParsedMetricRelabelConfigs.Len() == 0 {
+		t.Fatal("example metric_relabel_configs did not compile")
+	}
+	if cfg.Global.ExternalLabels.Get("monitor") != "promwriter" {
+		t.Fatalf("external labels = %s", cfg.Global.ExternalLabels)
+	}
+	if cfg.RemoteWrite.URL != "http://prometheus:9090/api/v1/write" {
+		t.Fatalf("remote_write.url = %q", cfg.RemoteWrite.URL)
+	}
+}
+
+func TestRemoteWriteAuth(t *testing.T) {
+	// bearer token file parses and is exclusive with inline token.
+	_, err := LoadBytes([]byte(`
+scrape_configs:
+  - job_name: j1
+    static_configs:
+      - targets: ["a:1"]
+remote_write:
+  url: http://x/api/v1/write
+  bearer_token: t1
+  bearer_token_file: /tmp/t
+`))
+	if err == nil || !strings.Contains(err.Error(), "bearer_token") {
+		t.Fatalf("err = %v, want bearer_token/file exclusivity error", err)
+	}
+
+	// Authorization header in headers conflicts with auth options.
+	_, err = LoadBytes([]byte(`
+scrape_configs:
+  - job_name: j1
+    static_configs:
+      - targets: ["a:1"]
+remote_write:
+  url: http://x/api/v1/write
+  headers:
+    Authorization: "Bearer t"
+  bearer_token_file: /tmp/t
+`))
+	if err == nil || !strings.Contains(err.Error(), "Authorization") {
+		t.Fatalf("err = %v, want Authorization header conflict error", err)
+	}
+
+	// basic_auth parses (password_file variant).
+	cfg, err := LoadBytes([]byte(`
+scrape_configs:
+  - job_name: j1
+    static_configs:
+      - targets: ["a:1"]
+remote_write:
+  url: http://x/api/v1/write
+  basic_auth:
+    username: u
+    password_file: /tmp/p
+`))
+	if err != nil {
+		t.Fatalf("LoadBytes: %v", err)
+	}
+	if cfg.RemoteWrite.BasicAuth == nil || cfg.RemoteWrite.BasicAuth.Username != "u" {
+		t.Fatalf("basic_auth = %+v", cfg.RemoteWrite.BasicAuth)
+	}
+
+	// authorization with type + credentials_file parses.
+	cfg, err = LoadBytes([]byte(`
+scrape_configs:
+  - job_name: j1
+    static_configs:
+      - targets: ["a:1"]
+remote_write:
+  url: http://x/api/v1/write
+  authorization:
+    type: Custom
+    credentials_file: /tmp/c
+`))
+	if err != nil {
+		t.Fatalf("LoadBytes: %v", err)
+	}
+	if cfg.RemoteWrite.Authorization.Type != "Custom" {
+		t.Fatalf("authorization.type = %q", cfg.RemoteWrite.Authorization.Type)
 	}
 }

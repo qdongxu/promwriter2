@@ -158,26 +158,27 @@ socket ──► gzip.Reader ──► bufio 窗口(256KB) ──► 自研流�
   Commit()                                           // scrape 成功：冲掉残余 + staleness diff + tracker 更新
   Rollback()                                         // scrape 失败：丢弃未 flush 尾巴 + 计数
   ```
-  处理链：`OnSample` → labelPipeline（target 标签 honor 合并 + VM metric relabel（LRU 缓存，relabel 后为空 = drop，计数）+ external_labels 缺省注入（不覆盖已有））→ label limits（`sample_limit`/`label_limit`/名称长度/值长度，**顺序对齐原生：metric relabel 之后计数**，超限整次 scrape 失败）→ 微批缓冲（哈希分桶，碰撞安全）→ 达水位线（1000 条）即 `sender.Add(Series)` 转发（非阻塞，false = shard 队列满 → 丢新 + 计数）。
+  处理链：`OnSample` → labelPipeline（target 标签 honor 合并 + VM metric relabel（LRU 缓存，relabel 后为空 = drop，计数）+ external_labels 缺省注入（不覆盖已有））→ label limits（`sample_limit`/`label_limit`/名称长度/值长度，**顺序对齐原生：metric relabel 之后计数**，超限整次 scrape 失败）→ 微批缓冲（哈希分桶，碰撞安全）→ 达水位线（1000 条）即 `sender.Add(Series)` 转发（非阻塞）。
 - 水位线转发：**转发延迟与 scrape 总时长解耦**，不等整次 scrape 结束。`Rollback` 只能丢"尚未转发的尾巴"，已转发部分存活（偏差见 §8）。Commit 时的 staleness diff：上轮存在、本轮缺失的 series（仅非显式时间戳，或 `track_timestamps_staleness`）→ 追发 StaleNaN。
 - `tracker.go`：per-target series 追踪（staleness diff 的"上轮集合"），上限 100000 条/目标（超限随机子集退化，见 §6）。
 - `staleness.go`：`StaleNaN` 常量（IEEE754 特定位型，prom 同款）。
 
 ### 4.7 internal/sender —— RW2 发送端（自研，无降级）
 
-- `shards.go`：N 个 shard，每个 = 有界队列 + 单 worker 串行发送。分片 = `fnv64(最终 labels) % N`——同 series 恒落同 shard，**series 内样本序天然保证**（规范要求），不同 series 并行。队列满丢新 + `queue_full` 计数（有损）。
+- `shards.go`：N 个 shard，每个 = 有界队列 + 单 worker 串行发送。分片 = `fnv64(最终 labels) % N`——同 series 恒落同 shard，**series 内样本序天然保证**（规范要求），不同 series 并行。队列元素 = series（一组标签 + 该轮抓取中它的样本）。队列满时**弹出最老的给新数据腾位**（丢老保新，`queue_full` 计数）：中断恢复后远端往往已越过积压数据的时间戳（out of order 拒绝），保留最新数据恢复最快。
+- **熔断器（per shard）**：连续 2 次 flush 未被 2xx 确认 → 打开——清空队列与在途批（`breaker_open` 计数），停止常规 flush；此后每 `retry.probe_interval`（默认 2s）把探测周期内新到的数据打成一个批发送一次：成功即关闭熔断恢复正常，失败即丢弃该批。**fail fast + 探测恢复**：中断期间零积压、不轰远端；探测用的是新鲜数据，对 OOO 拒绝场景自愈（远端一接受就恢复）。
 - `batch.go`：每请求独立 `writev2.SymbolsTable`（`SymbolizeLabels` 自动去重、首元素空串、labels 字典序——规范 MUST）；float 与 histogram 拆成不同 TimeSeries（规范 MUST NOT 混装）；批内按系列归并排序；samples 按时间戳升序（规范 MUST）。批触发三条件（任一满足即发）：样本数（默认 2000）/ 序列化估算字节（默认 4MiB）/ `flush_interval + rand[0, flush_jitter)`。
 - `client.go`：单次 POST = snappy(protobuf) body + 4 个保留头：
   - `Content-Type: application/x-protobuf;proto=io.prometheus.write.v2.Request`
   - `Content-Encoding: snappy`
   - `X-Prometheus-Remote-Write-Version: 2.0.0`
   - `User-Agent: promwriter/<version>`
-  用户自定义头在 config 层即拒绝覆盖保留头。重试矩阵（规范语义）：**4xx（非 429）不重试**（丢弃 + `non_retryable` 计数）；**429 可重试**（尊重 `Retry-After`）；**5xx / 网络错误指数退避重试**；attempts 耗尽丢弃 + `retries_exhausted` 计数。单请求超时 = 控制点①。
+  用户自定义头在 config 层即拒绝覆盖保留头。重试矩阵（规范语义）：**4xx（非 429）不重试**（丢弃；读取响应体分类计数：`out_of_order`（"out of order sample"，远端已越过该时间戳）/ `duplicate`（重复时间戳）/ `non_retryable`（其余 4xx），并截断响应体记入错误日志）；**429 可重试**（尊重 `Retry-After`）；**5xx / 网络错误指数退避重试**；attempts 耗尽丢弃 + `retries_exhausted` 计数。单请求超时 = 控制点①。`Send` 返回是否被 2xx 确认，驱动 shard 熔断状态机（见 shards.go）。
 - `metadata.go`：Metadata（TYPE/HELP/UNIT）按系列哈希缓存（shard 单协程内无锁），仅变化时随批携带；缓存超 10 万条随机逐出。exemplar 无时间戳时由 parser 以样本有效 ts 补齐（规范要求 exemplar 必须带 ts）。
 
 ### 4.8 internal/observation
 
-自有指标统一前缀 `promwriter_`：`promwriter_sent_samples_total` / `promwriter_sent_bytes_total` / `promwriter_sent_requests_total`、`promwriter_dropped_samples_total{reason=queue_full|non_retryable|retries_exhausted|scrape_rollback}`、`promwriter_shard_queue_length{shard}`、`promwriter_flush_duration_seconds`、`promwriter_scrape_duration_seconds{job}`、`promwriter_scrape_errors_total{job,reason}`；scrape 侧 up/scrape_* 指标见 health.go（走数据面透传）。本进程自暴露于 `-http.listen`（默认 :9199）的 `/metrics`。
+自有指标统一前缀 `promwriter_`：`promwriter_sent_samples_total` / `promwriter_sent_bytes_total` / `promwriter_sent_requests_total`、`promwriter_dropped_samples_total{reason=queue_full|breaker_open|non_retryable|out_of_order|duplicate|retries_exhausted|scrape_rollback}`、`promwriter_shard_queue_length{shard}`、`promwriter_flush_duration_seconds`、`promwriter_scrape_duration_seconds{job}`、`promwriter_scrape_errors_total{job,reason}`；scrape 侧 up/scrape_* 指标见 health.go（走数据面透传）。本进程自暴露于 `-http.listen`（默认 :9199）的 `/metrics`。
 
 自观测与进程接口：CLI 旗标 `-config.file` / `-http.listen` / `-log.level` / `-version`（打印版本后退出）。**main.go 使用私有 `flag.FlagSet` 解析命令行**——VM 的 promrelabel 传递依赖（lib/logger、lib/bytesutil→lib/filestream、lib/fs、lib/buildinfo）会在包 init 时向 Go 默认全局旗标注册表注册 `-version`、`-logger*`、`-fs.*` 等旗标；这些代码被链接但从不执行（我们的数据路径零文件 IO），私有 FlagSet 保证它们不出现在 `-h`、也不可被解析。
 
@@ -203,7 +204,7 @@ socket ──► gzip.Reader ──► bufio 窗口(256KB) ──► 自研流�
 | 解析窗口 | N_target × 256KB | 每 loop 一个 `bufio.Reader`；超长行动态扩（单行上限 16MiB） |
 | gzip 解压窗口 | N_target × 32KB | gzip 格式固有滑窗 |
 | sink 微批 | N_target × 水位线(1000) × ~150B | OnSample 到转发之间的在途样本 |
-| shard 队列 | N_shard × 队列容量(默认 10000) | 有界，满则丢新（有损设计） |
+| shard 队列 | N_shard × 队列容量(默认 10000 series) | 有界，满则弹最老（丢老保新）；熔断打开时清空（有损设计） |
 | 在途 HTTP 批 | N_shard × 1 × ≤4MiB | 正在 snappy/发送中的请求 |
 | staleness tracker | N_target × min(系列数, 100000) × ~200B | per-target 上轮 series 集合；超上限随机子集退化（偏差可接受） |
 | series/relabel/metadata 缓存 | 有界 LRU（10000/10000/100000） | 三个缓存各自独立上限 |
@@ -215,7 +216,7 @@ socket ──► gzip.Reader ──► bufio 窗口(256KB) ──► 自研流�
 ## 7. 有损语义（与 vmagent 的核心差异）
 
 - 无 WAL、无磁盘、无断点续传：进程重启期间的数据不可恢复。
-- 丢弃点全景（全部计数上报 `promwriter_dropped_samples_total`）：`queue_full`（shard 队列满丢新）、`non_retryable`（4xx）、`retries_exhausted`（重试耗尽）、`scrape_rollback`（scrape 失败丢未转发尾巴）。body_size_limit 超限属 scrape 错误（up=0 + scrape_errors_total），relabel drop 属正常功能（PostRelabel 统计可见），不计入 dropped。
+- 丢弃点全景（全部计数上报 `promwriter_dropped_samples_total`）：`queue_full`（shard 队列满弹出的最老 series）、`breaker_open`（熔断打开时清空的积压 + 探测失败周期丢弃）、`out_of_order`/`duplicate`（4xx 按响应体分类）、`non_retryable`（其余 4xx）、`retries_exhausted`（重试耗尽）、`scrape_rollback`（scrape 失败丢未转发尾巴）。body_size_limit 超限属 scrape 错误（up=0 + scrape_errors_total），relabel drop 属正常功能（PostRelabel 统计可见），不计入 dropped。**设计取向**：中断期间丢老保新 + fail fast，恢复后从最新数据接上——不重放注定被远端按 out of order 拒绝的历史。
 - staleness 标记（StaleNaN）**不丢**：原样透传，保证目标消失时远端能正确收敛序列。
 - 停机：收 SIGTERM/SIGINT → 停抓取（中止在途，Rollback）→ 尽力 flush ≤ `flush_on_shutdown`（默认 15s）→ 退出；未 flush 部分丢弃。reload（SIGHUP）同窗口停旧建新（停旧时发 staleness）。
 
@@ -266,7 +267,7 @@ remote_write:
       flush_jitter: 1s           # ④ 推送打散
     shards: 4                    # ④ 推送并发
     queue:
-      capacity: 10000            # shard 队列上限，满丢新
+      capacity: 10000            # shard 队列上限（series 计），满弹最老
     headers:
       X-Custom-Header: value     # 不得覆盖 4 个保留头
 
@@ -380,7 +381,7 @@ promwriter/                           # module promwriter（二进制名与 modu
 - **流式窗口单测**（✅）：窗口边界、超长行扩窗（>256KB）、行跨块、gzip 手动解压、body_size_limit 断流时机。
 - **语义对齐语料**（✅ 部分覆盖）：honor_labels 合并（含 exported_ 碰撞链）、HonorTimestamps、limits 触发整次失败、staleness diff（显式 ts 例外 + TrackTimestampsStaleness）、Rollback 丢尾计数。**待补**：与 prom 原生 loop 的 golden 输出 diff。
 - **RW2 规范符合性**（✅）：symbol 表不变式（去重/首空串/refs 指向）、float 与 histogram 不混装、samples/exemplars 升序、exemplar 带 ts、保留头精确值、429 Retry-After、4xx 不重试、重试耗尽。
-- **有损边界**（✅）：队列满丢新（≤capacity+1）、重试耗尽、Rollback 尾巴、`dropped_samples_total` 各 reason 计数。
+- **有损边界**（✅）：队列满丢老保新（≤capacity）、熔断打开清空 + 探测周期丢弃、重试耗尽、Rollback 尾巴、`dropped_samples_total` 各 reason 计数（含 4xx 细分 out_of_order/duplicate）。
 - **E2E 全链路**（✅）：httptest exporter → Pool/Loop/Fetcher/parser/sink/sender → httptest RW2 接收端；断言样本值/标签合并/up=1/metadata/第二轮到达/目标删除 StaleNaN/Stop 后停止增长。
 - **内存恒定基准**（待补）：持续抓取 GB 级 body，RSS 曲线平直（这是 v2 架构的验收项）。
 - **混沌**（待补）：接收端 5xx/429/慢/死、网络半开、超大 label、乱序 SD 更新。
