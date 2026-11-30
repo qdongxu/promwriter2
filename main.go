@@ -38,10 +38,21 @@ var (
 const gracefulFlushDefault = 15 * time.Second
 
 func main() {
-	configFile := flag.String("config.file", "promwriter.yml", "配置文件路径")
-	httpListen := flag.String("http.listen", ":9199", "自观测 HTTP 监听地址（/metrics、/-/healthy、/-/ready）")
-	logLevel := flag.String("log.level", "info", "日志级别：debug|info|warn|error")
-	flag.Parse()
+	// 使用私有 FlagSet，而非默认 flag.CommandLine：VM 的 promrelabel 传递依赖
+	// （lib/logger、lib/bytesutil、lib/fs、lib/buildinfo 等）会在包 init 时向
+	// 默认注册表注册它们自己的旗标（-version、-logger*、-fs.*、-internString*…）。
+	// 私有 FlagSet 保证这些旗标不出现在 -h 输出中、也不会被解析。
+	fs := flag.NewFlagSet("promwriter", flag.ExitOnError)
+	configFile := fs.String("config.file", "promwriter.yml", "配置文件路径")
+	httpListen := fs.String("http.listen", ":9199", "自观测 HTTP 监听地址（/metrics、/-/healthy、/-/ready）")
+	logLevel := fs.String("log.level", "info", "日志级别：debug|info|warn|error")
+	showVersion := fs.Bool("version", false, "Show promwriter version")
+	fs.Parse(os.Args[1:])
+
+	if *showVersion {
+		fmt.Printf("promwriter %s (commit %s, %s)\n", version, commit, runtime.Version())
+		return
+	}
 
 	logger := newLogger(*logLevel)
 	slog.SetDefault(logger)

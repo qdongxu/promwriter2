@@ -179,6 +179,8 @@ socket ──► gzip.Reader ──► bufio 窗口(256KB) ──► 自研流�
 
 自有指标统一前缀 `promwriter_`：`promwriter_sent_samples_total` / `promwriter_sent_bytes_total` / `promwriter_sent_requests_total`、`promwriter_dropped_samples_total{reason=queue_full|non_retryable|retries_exhausted|scrape_rollback}`、`promwriter_shard_queue_length{shard}`、`promwriter_flush_duration_seconds`、`promwriter_scrape_duration_seconds{job}`、`promwriter_scrape_errors_total{job,reason}`；scrape 侧 up/scrape_* 指标见 health.go（走数据面透传）。本进程自暴露于 `-http.listen`（默认 :9199）的 `/metrics`。
 
+自观测与进程接口：CLI 旗标 `-config.file` / `-http.listen` / `-log.level` / `-version`（打印版本后退出）。**main.go 使用私有 `flag.FlagSet` 解析命令行**——VM 的 promrelabel 传递依赖（lib/logger、lib/bytesutil→lib/filestream、lib/fs、lib/buildinfo）会在包 init 时向 Go 默认全局旗标注册表注册 `-version`、`-logger*`、`-fs.*` 等旗标；这些代码被链接但从不执行（我们的数据路径零文件 IO），私有 FlagSet 保证它们不出现在 `-h`、也不可被解析。
+
 ---
 
 ## 5. 四个控制点
