@@ -1,0 +1,70 @@
+// Package observation defines promwriter's self-observability metrics.
+package observation
+
+import (
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
+)
+
+// Metrics holds all promwriter_* metrics. They are registered on the local
+// registry served at /metrics; they never enter the remote write stream.
+type Metrics struct {
+	// DroppedSamples counts samples dropped by the lossy pipeline.
+	// reason: queue_full | non_retryable | retries_exhausted | scrape_rollback.
+	DroppedSamples *prometheus.CounterVec
+	// SentSamples counts samples successfully delivered via RW2.
+	SentSamples prometheus.Counter
+	// SentBytes counts request body bytes (snappy-compressed) successfully delivered.
+	SentBytes prometheus.Counter
+	// SentRequests counts RW2 requests successfully delivered (2xx).
+	SentRequests prometheus.Counter
+	// ShardQueueLength is the current number of queued series per shard.
+	ShardQueueLength *prometheus.GaugeVec
+	// FlushDuration measures shard flushes (batch build + HTTP send incl. retries).
+	FlushDuration prometheus.Histogram
+	// ScrapeDuration measures scrape cycles per job.
+	ScrapeDuration *prometheus.HistogramVec
+	// ScrapeErrors counts scrape failures per job and reason.
+	ScrapeErrors *prometheus.CounterVec
+}
+
+// New creates and registers the metrics on reg.
+func New(reg prometheus.Registerer) *Metrics {
+	factory := promauto.With(reg)
+	return &Metrics{
+		DroppedSamples: factory.NewCounterVec(prometheus.CounterOpts{
+			Name: "promwriter_dropped_samples_total",
+			Help: "Samples dropped by the lossy pipeline, by reason (queue_full, non_retryable, retries_exhausted, scrape_rollback).",
+		}, []string{"reason"}),
+		SentSamples: factory.NewCounter(prometheus.CounterOpts{
+			Name: "promwriter_sent_samples_total",
+			Help: "Samples successfully delivered via Remote Write 2.0.",
+		}),
+		SentBytes: factory.NewCounter(prometheus.CounterOpts{
+			Name: "promwriter_sent_bytes_total",
+			Help: "Remote Write 2.0 request body bytes (snappy-compressed) successfully delivered.",
+		}),
+		SentRequests: factory.NewCounter(prometheus.CounterOpts{
+			Name: "promwriter_sent_requests_total",
+			Help: "Remote Write 2.0 requests successfully delivered.",
+		}),
+		ShardQueueLength: factory.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "promwriter_shard_queue_length",
+			Help: "Current number of queued series per remote write shard.",
+		}, []string{"shard"}),
+		FlushDuration: factory.NewHistogram(prometheus.HistogramOpts{
+			Name:    "promwriter_flush_duration_seconds",
+			Help:    "Duration of remote write shard flushes (batch build + delivery incl. retries).",
+			Buckets: prometheus.ExponentialBuckets(0.001, 2, 16),
+		}),
+		ScrapeDuration: factory.NewHistogramVec(prometheus.HistogramOpts{
+			Name:    "promwriter_scrape_duration_seconds",
+			Help:    "Duration of scrape cycles by job.",
+			Buckets: prometheus.ExponentialBuckets(0.005, 2, 16),
+		}, []string{"job"}),
+		ScrapeErrors: factory.NewCounterVec(prometheus.CounterOpts{
+			Name: "promwriter_scrape_errors_total",
+			Help: "Scrape failures by job and reason (fetch, parse, limit).",
+		}, []string{"job", "reason"}),
+	}
+}

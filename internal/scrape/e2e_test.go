@@ -1,0 +1,297 @@
+package scrape
+
+// e2e_test.go: full-chain integration test.
+//
+// exporter (httptest, text format) → Pool/Loop (offset scheduling, scrape
+// phase) → Fetcher (HTTP + Accept/Accept-Encoding) → parser (streaming) →
+// sink (honor merge, watermark batching) → sender (RW2 wire format, snappy,
+// shards) → receiver (httptest RW2 endpoint).
+//
+// Assertions cover the real wire payload (labels, values, metadata),
+// up/health series, staleness markers on target removal, and clean shutdown.
+
+import (
+	"context"
+	"io"
+	"log/slog"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/golang/snappy"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/common/model"
+	promconfig "github.com/prometheus/prometheus/config"
+	"github.com/prometheus/prometheus/model/labels"
+	writev2 "github.com/prometheus/prometheus/prompb/io/prometheus/write/v2"
+
+	"promwriter/internal/config"
+	"promwriter/internal/discovery"
+	"promwriter/internal/observation"
+	"promwriter/internal/sender"
+	"promwriter/internal/sink"
+)
+
+const e2eBody = `# HELP foo_metric A test gauge.
+# TYPE foo_metric gauge
+foo_metric{a="b"} 42
+foo_metric{a="c"} 43
+# HELP bar_metric Another gauge.
+# TYPE bar_metric gauge
+bar_metric 7
+`
+
+// recvRW2 records every decoded RW2 request the sender delivers.
+type recvRW2 struct {
+	mu       sync.Mutex
+	srv      *httptest.Server
+	requests []writev2.Request
+}
+
+func newRecvRW2(t *testing.T) *recvRW2 {
+	t.Helper()
+	r := &recvRW2{}
+	r.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		body, _ := io.ReadAll(io.LimitReader(req.Body, 1<<28))
+		raw, err := snappy.Decode(nil, body)
+		if err != nil {
+			t.Errorf("snappy: %v", err)
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		var wr writev2.Request
+		if err := wr.Unmarshal(raw); err != nil {
+			t.Errorf("unmarshal: %v", err)
+		}
+		r.mu.Lock()
+		r.requests = append(r.requests, wr)
+		r.mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(r.srv.Close)
+	return r
+}
+
+type sample struct {
+	labels labels.Labels
+	value  float64
+	ts     int64
+}
+
+// allSamples flattens every captured request into (labels, value, ts) rows.
+func (r *recvRW2) allSamples(t *testing.T) []sample {
+	t.Helper()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []sample
+	for _, req := range r.requests {
+		var sb labels.ScratchBuilder
+		for i := range req.Timeseries {
+			ls, err := req.Timeseries[i].ToLabels(&sb, req.Symbols)
+			if err != nil {
+				t.Fatalf("ToLabels: %v", err)
+			}
+			for _, s := range req.Timeseries[i].Samples {
+				out = append(out, sample{labels: ls.Copy(), value: s.Value, ts: s.Timestamp})
+			}
+		}
+	}
+	return out
+}
+
+func (r *recvRW2) requestCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.requests)
+}
+
+// waitFor polls until fn passes (5s budget) — shard flushes are asynchronous.
+func waitFor(t *testing.T, what string, fn func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if fn() {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", what)
+}
+
+func findSamples(all []sample, name, instance string) []sample {
+	var out []sample
+	for _, s := range all {
+		if s.labels.Get(labels.MetricName) == name && s.labels.Get("instance") == instance {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func TestE2EFullChain(t *testing.T) {
+	// Scrape source.
+	exp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/metrics" {
+			http.NotFound(w, r)
+			return
+		}
+		if got := r.Header.Get("Accept-Encoding"); got != "gzip" {
+			t.Errorf("Accept-Encoding = %q, want gzip", got)
+		}
+		io.WriteString(w, e2eBody)
+	}))
+	t.Cleanup(exp.Close)
+
+	// Remote write receiver.
+	recv := newRecvRW2(t)
+
+	// Sender + sink.
+	reg := prometheus.NewRegistry()
+	metrics := observation.New(reg)
+	rwCfg := &config.RemoteWriteConfig{
+		URL:     recv.srv.URL,
+		Timeout: model.Duration(2 * time.Second),
+		Shards:  1,
+		Queue:   config.QueueConfig{Capacity: 256},
+		Batch: config.BatchConfig{
+			Samples:       1, // flush after every Add
+			Bytes:         4 << 20,
+			FlushInterval: model.Duration(50 * time.Millisecond),
+		},
+		Retry: config.RetryConfig{Attempts: 2, MinBackoff: model.Duration(10 * time.Millisecond), MaxBackoff: model.Duration(50 * time.Millisecond)},
+	}
+	sd, err := sender.New(rwCfg, metrics, slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sk := sink.NewSink(sd, labels.EmptyLabels(), metrics, slog.Default())
+
+	// Pool with a fast interval.
+	sc := &config.ScrapeConfig{
+		ScrapeConfig: promconfig.ScrapeConfig{
+			JobName:        "e2e",
+			ScrapeInterval: model.Duration(200 * time.Millisecond),
+			ScrapeTimeout:  model.Duration(150 * time.Millisecond),
+			EnableCompression: true,
+		},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	pool, err := NewPool(ctx, sc, sk, metrics, slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Hand-built static target (as BuildTargets would produce).
+	address := strings.TrimPrefix(exp.URL, "http://")
+	tgt := &discovery.Target{
+		JobName: "e2e",
+		Labels: labels.FromStrings(
+			"job", "e2e",
+			"instance", address,
+			"__address__", address,
+			"__scheme__", "http",
+			"__metrics_path__", "/metrics",
+			"__scrape_interval__", "200ms",
+			"__scrape_timeout__", "150ms",
+		),
+		SampleLabels: labels.FromStrings("job", "e2e", "instance", address),
+		URL:          exp.URL + "/metrics",
+		Interval:     200 * time.Millisecond,
+		Timeout:      150 * time.Millisecond,
+	}
+	pool.Sync([]*discovery.Target{tgt})
+
+	// Scraped samples arrive with target labels merged and HonorTimestamps
+	// semantics (ts = scrape start).
+	waitFor(t, "foo_metric{a=b} sample", func() bool {
+		return len(findSamples(recv.allSamples(t), "foo_metric", address)) > 0
+	})
+	{
+		got := findSamples(recv.allSamples(t), "foo_metric", address)
+		var valB, valC float64
+		var sawB, sawC bool
+		var jobOK bool
+		for _, s := range got {
+			switch s.labels.Get("a") {
+			case "b":
+				valB, sawB = s.value, true
+			case "c":
+				valC, sawC = s.value, true
+			}
+			if s.labels.Get("job") == "e2e" {
+				jobOK = true
+			}
+		}
+		if !sawB || !sawC || valB != 42 || valC != 43 || !jobOK {
+			t.Fatalf("foo_metric samples wrong: got %+v", got)
+		}
+	}
+
+	// Report series are emitted too (up=1 gauge).
+	waitFor(t, "up series", func() bool {
+		for _, s := range recv.allSamples(t) {
+			if s.labels.Get(labels.MetricName) == "up" && s.labels.Get("job") == "e2e" && s.value == 1 {
+				return true
+			}
+		}
+		return false
+	})
+
+	// Metadata rides along (TYPE gauge on foo).
+	waitFor(t, "foo metadata", func() bool {
+		recv.mu.Lock()
+		defer recv.mu.Unlock()
+		for _, req := range recv.requests {
+			for i := range req.Timeseries {
+				var sb labels.ScratchBuilder
+				ls, err := req.Timeseries[i].ToLabels(&sb, req.Symbols)
+				if err != nil {
+					continue
+				}
+				if ls.Get(labels.MetricName) == "foo_metric" && ls.Get("a") == "b" {
+					md, err := req.Timeseries[i].ToMetadata(req.Symbols)
+					if err == nil && md.Type == model.MetricTypeGauge && md.Help == "A test gauge." {
+						return true
+					}
+				}
+			}
+		}
+		return false
+	})
+
+	// Series must be scraped repeatedly (loop runs at the interval).
+	n1 := len(findSamples(recv.allSamples(t), "foo_metric", address))
+	waitFor(t, "second round of samples", func() bool {
+		return len(findSamples(recv.allSamples(t), "foo_metric", address)) > n1
+	})
+
+	// Removing the target stops its loop and marks the series stale.
+	pool.Sync(nil)
+	waitFor(t, "staleness markers", func() bool {
+		for _, s := range findSamples(recv.allSamples(t), "foo_metric", address) {
+			if math.Float64bits(s.value) == math.Float64bits(sink.StaleNaN) {
+				return true
+			}
+		}
+		return false
+	})
+
+	// Shutdown without staleness: no new samples after Stop.
+	pool.Stop(false)
+	sd.Close(context.Background())
+
+	// Poll a moment and confirm the receiver stops growing.
+	base := recv.requestCount()
+	time.Sleep(250 * time.Millisecond)
+	if got := recv.requestCount(); got > base+1 {
+		t.Fatalf("receiver got %d new requests after shutdown, want ≤1", got-base)
+	}
+}
+
+// newScratch avoids reusing a builder across ToLabels calls in loops.
+func newScratch() labels.ScratchBuilder { return labels.ScratchBuilder{} }

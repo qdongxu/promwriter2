@@ -1,0 +1,345 @@
+package config
+
+import (
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/prometheus/common/model"
+	promconfig "github.com/prometheus/prometheus/config"
+)
+
+const fullYAML = `
+global:
+  scrape_interval: 15s
+  scrape_timeout: 5s
+  external_labels:
+    env: prod
+    monitor: promwriter
+
+scrape_configs:
+  - job_name: node
+    static_configs:
+      - targets: ["localhost:9100"]
+    relabel_configs:
+      - source_labels: [job]
+        regex: node
+        target_label: node_role
+        replacement: "edge"
+    metric_relabel_configs:
+      - action: drop
+        source_labels: [__name__]
+        regex: "go_.*"
+      - action: lowercase
+        source_labels: [instance]
+        target_label: instance
+
+remote_write:
+  url: http://prom:9090/api/v1/write
+  headers:
+    X-Custom: v1
+  batch:
+    samples: 500
+    bytes: 1048576
+    flush_interval: 2s
+    flush_jitter: 200ms
+  shards: 2
+  retry:
+    attempts: 5
+    min_backoff: 10ms
+    max_backoff: 1s
+`
+
+func TestLoadFullConfig(t *testing.T) {
+	cfg, err := LoadBytes([]byte(fullYAML))
+	if err != nil {
+		t.Fatalf("LoadBytes: %v", err)
+	}
+
+	if got := cfg.Global.ScrapeInterval; got != model.Duration(15*time.Second) {
+		t.Errorf("global scrape_interval = %v", got)
+	}
+	if got := cfg.Global.ExternalLabels.Get("env"); got != "prod" {
+		t.Errorf("external label env = %q", got)
+	}
+
+	if len(cfg.ScrapeConfigs) != 1 {
+		t.Fatalf("scrape configs = %d", len(cfg.ScrapeConfigs))
+	}
+	sc := cfg.ScrapeConfigs[0]
+
+	// Embedded Prometheus defaults must have been applied.
+	if sc.MetricsPath != "/metrics" {
+		t.Errorf("metrics_path = %q, want /metrics", sc.MetricsPath)
+	}
+	if sc.Scheme != "http" {
+		t.Errorf("scheme = %q, want http", sc.Scheme)
+	}
+	if sc.ScrapeInterval != model.Duration(15*time.Second) {
+		t.Errorf("scrape_interval = %v", sc.ScrapeInterval)
+	}
+	if sc.ScrapeTimeout != model.Duration(5*time.Second) {
+		t.Errorf("scrape_timeout = %v", sc.ScrapeTimeout)
+	}
+	if sc.EnableCompression != true {
+		t.Errorf("enable_compression default = %v, want true", sc.EnableCompression)
+	}
+	if !sc.HTTPClientConfig.FollowRedirects {
+		t.Errorf("follow_redirects default = false, want true")
+	}
+
+	// The embedded Prometheus relabel fields stay nil (node surgery).
+	if sc.ScrapeConfig.RelabelConfigs != nil || sc.ScrapeConfig.MetricRelabelConfigs != nil {
+		t.Errorf("embedded prom relabel configs must be nil, got %v/%v",
+			sc.ScrapeConfig.RelabelConfigs, sc.ScrapeConfig.MetricRelabelConfigs)
+	}
+
+	// VM relabel rules parsed.
+	if len(sc.RelabelConfigs) != 1 {
+		t.Fatalf("VM relabel configs = %d, want 1", len(sc.RelabelConfigs))
+	}
+	if len(sc.MetricRelabelConfigs) != 2 {
+		t.Fatalf("VM metric relabel configs = %d, want 2", len(sc.MetricRelabelConfigs))
+	}
+	if sc.ParsedRelabelConfigs == nil || sc.ParsedMetricRelabelConfigs == nil {
+		t.Fatal("parsed relabel configs must be compiled")
+	}
+	if sc.ParsedMetricRelabelConfigs.Len() != 2 {
+		t.Errorf("parsed metric relabel len = %d, want 2", sc.ParsedMetricRelabelConfigs.Len())
+	}
+
+	// Remote write.
+	rw := cfg.RemoteWrite
+	if rw.URL != "http://prom:9090/api/v1/write" {
+		t.Errorf("rw url = %q", rw.URL)
+	}
+	if rw.Headers["X-Custom"] != "v1" {
+		t.Errorf("rw header = %q", rw.Headers["X-Custom"])
+	}
+	if rw.Batch.Samples != 500 {
+		t.Errorf("batch samples = %d, want 500", rw.Batch.Samples)
+	}
+	if rw.Shards != 2 {
+		t.Errorf("shards = %d, want 2", rw.Shards)
+	}
+	if rw.Retry.Attempts != 5 {
+		t.Errorf("retry attempts = %d, want 5", rw.Retry.Attempts)
+	}
+}
+
+func TestDefaultsApplied(t *testing.T) {
+	cfg, err := LoadBytes([]byte(`
+scrape_configs:
+  - job_name: j1
+    static_configs:
+      - targets: ["a:1"]
+remote_write:
+  url: http://x/api/v1/write
+`))
+	if err != nil {
+		t.Fatalf("LoadBytes: %v", err)
+	}
+
+	// Global defaults come from the Prometheus reference defaults.
+	if cfg.Global.ScrapeInterval != promconfig.DefaultGlobalConfig.ScrapeInterval {
+		t.Errorf("default scrape_interval = %v", cfg.Global.ScrapeInterval)
+	}
+	sc := cfg.ScrapeConfigs[0]
+	if sc.ScrapeInterval != cfg.Global.ScrapeInterval {
+		t.Errorf("job scrape_interval = %v, want global %v", sc.ScrapeInterval, cfg.Global.ScrapeInterval)
+	}
+	if sc.ScrapeTimeout != promconfig.DefaultGlobalConfig.ScrapeTimeout {
+		t.Errorf("job scrape_timeout = %v", sc.ScrapeTimeout)
+	}
+
+	rw := cfg.RemoteWrite
+	if rw.Timeout != model.Duration(30*time.Second) {
+		t.Errorf("rw timeout default = %v", rw.Timeout)
+	}
+	if rw.Shards != 4 {
+		t.Errorf("rw shards default = %d", rw.Shards)
+	}
+	if rw.Queue.Capacity != 10000 {
+		t.Errorf("rw queue capacity default = %d", rw.Queue.Capacity)
+	}
+	if rw.Batch.Samples != 2000 || rw.Batch.Bytes != 4<<20 {
+		t.Errorf("rw batch defaults = %d/%d", rw.Batch.Samples, rw.Batch.Bytes)
+	}
+	if rw.Batch.FlushInterval != model.Duration(5*time.Second) {
+		t.Errorf("rw flush interval default = %v", rw.Batch.FlushInterval)
+	}
+	if rw.Retry.Attempts != 3 {
+		t.Errorf("rw retry attempts default = %d", rw.Retry.Attempts)
+	}
+	if rw.FlushOnShutdown != model.Duration(15*time.Second) {
+		t.Errorf("rw flush_on_shutdown default = %v", rw.FlushOnShutdown)
+	}
+}
+
+func TestTimeoutCappedToInterval(t *testing.T) {
+	// Global timeout larger than the job interval: the job timeout must be
+	// capped to the interval.
+	cfg, err := LoadBytes([]byte(`
+global:
+  scrape_interval: 10s
+  scrape_timeout: 20s
+scrape_configs:
+  - job_name: j1
+    static_configs:
+      - targets: ["a:1"]
+remote_write:
+  url: http://x/api/v1/write
+`))
+	if err != nil {
+		t.Fatalf("LoadBytes: %v", err)
+	}
+	sc := cfg.ScrapeConfigs[0]
+	if sc.ScrapeTimeout != model.Duration(10*time.Second) {
+		t.Errorf("capped scrape_timeout = %v, want 10s", sc.ScrapeTimeout)
+	}
+}
+
+func TestTimeoutGreaterThanIntervalError(t *testing.T) {
+	_, err := LoadBytes([]byte(`
+scrape_configs:
+  - job_name: j1
+    scrape_interval: 5s
+    scrape_timeout: 10s
+    static_configs:
+      - targets: ["a:1"]
+remote_write:
+  url: http://x/api/v1/write
+`))
+	if err == nil || !strings.Contains(err.Error(), "scrape timeout") {
+		t.Fatalf("err = %v, want timeout>interval error", err)
+	}
+}
+
+func TestReservedHeadersRejected(t *testing.T) {
+	for _, h := range []string{
+		"Content-Type",
+		"content-encoding",
+		"X-Prometheus-Remote-Write-Version",
+		"user-agent",
+	} {
+		_, err := LoadBytes([]byte(`
+scrape_configs:
+  - job_name: j1
+    static_configs:
+      - targets: ["a:1"]
+remote_write:
+  url: http://x/api/v1/write
+  headers:
+    ` + h + `: v
+`))
+		if err == nil || !strings.Contains(err.Error(), "reserved") {
+			t.Errorf("header %q: err = %v, want reserved-header rejection", h, err)
+		}
+	}
+}
+
+func TestMissingRemoteWriteRejected(t *testing.T) {
+	_, err := LoadBytes([]byte(`
+scrape_configs:
+  - job_name: j1
+    static_configs:
+      - targets: ["a:1"]
+`))
+	if err == nil || !strings.Contains(err.Error(), "remote_write") {
+		t.Fatalf("err = %v, want remote_write required error", err)
+	}
+}
+
+func TestDuplicateJobNameRejected(t *testing.T) {
+	_, err := LoadBytes([]byte(`
+scrape_configs:
+  - job_name: j1
+    static_configs:
+      - targets: ["a:1"]
+  - job_name: j1
+    static_configs:
+      - targets: ["b:2"]
+remote_write:
+  url: http://x/api/v1/write
+`))
+	if err == nil || !strings.Contains(err.Error(), "duplicate") {
+		t.Fatalf("err = %v, want duplicate job_name error", err)
+	}
+}
+
+func TestUnknownFieldRejected(t *testing.T) {
+	_, err := LoadBytes([]byte(`
+scrape_configs:
+  - job_name: j1
+    static_configs:
+      - targets: ["a:1"]
+    bogus_field: true
+remote_write:
+  url: http://x/api/v1/write
+`))
+	if err == nil {
+		t.Fatal("unknown scrape field must be rejected (strict decoding)")
+	}
+}
+
+func TestUnknownTopLevelRejected(t *testing.T) {
+	_, err := LoadBytes([]byte(`
+bogus: 1
+remote_write:
+  url: http://x/api/v1/write
+`))
+	if err == nil {
+		t.Fatal("unknown top-level field must be rejected")
+	}
+}
+
+func TestVMExtendedActionParsed(t *testing.T) {
+	// VM-only actions must survive the node surgery and compile.
+	cfg, err := LoadBytes([]byte(`
+scrape_configs:
+  - job_name: j1
+    static_configs:
+      - targets: ["a:1"]
+    metric_relabel_configs:
+      - action: replace_all
+        source_labels: [__name__]
+        regex: "(.*)"
+        target_label: __tmp_x
+        replacement: "$1"
+      - action: lowercase
+        source_labels: [instance]
+        target_label: instance
+      - action: keep_if_contains
+        target_label: __name__
+        source_labels: [job]
+remote_write:
+  url: http://x/api/v1/write
+`))
+	if err != nil {
+		t.Fatalf("LoadBytes: %v", err)
+	}
+	sc := cfg.ScrapeConfigs[0]
+	if len(sc.MetricRelabelConfigs) != 3 {
+		t.Fatalf("metric relabel configs = %d, want 3", len(sc.MetricRelabelConfigs))
+	}
+	if sc.ParsedMetricRelabelConfigs == nil {
+		t.Fatal("parsed metric relabel configs is nil")
+	}
+}
+
+func TestBatchJitterValidation(t *testing.T) {
+	_, err := LoadBytes([]byte(`
+scrape_configs:
+  - job_name: j1
+    static_configs:
+      - targets: ["a:1"]
+remote_write:
+  url: http://x/api/v1/write
+  batch:
+    flush_interval: 1s
+    flush_jitter: 2s
+`))
+	if err == nil || !strings.Contains(err.Error(), "flush_jitter") {
+		t.Fatalf("err = %v, want flush_jitter > flush_interval error", err)
+	}
+}

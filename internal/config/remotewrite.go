@@ -1,0 +1,160 @@
+package config
+
+import (
+	"fmt"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/prometheus/common/model"
+)
+
+// reservedHeaders must not be overridden by user configuration; they are set
+// by the RW2 client itself.
+var reservedHeaders = map[string]struct{}{
+	"content-type":                     {},
+	"content-encoding":                 {},
+	"x-prometheus-remote-write-version": {},
+	"user-agent":                       {},
+}
+
+// RemoteWriteConfig configures the single Remote Write 2.0 destination.
+// promwriter is RW2-only: there is no downgrade path to Remote Write 1.x.
+type RemoteWriteConfig struct {
+	// URL of the remote write receiver endpoint (e.g. http://prom:9090/api/v1/write).
+	URL     string            `yaml:"url"`
+	Headers map[string]string `yaml:"headers,omitempty"`
+
+	// Timeout is the per-attempt HTTP timeout. Default 30s.
+	Timeout model.Duration `yaml:"timeout,omitempty"`
+
+	// Shards is the number of per-shard queues; series are mapped by label
+	// hash so each series always travels the same shard, preserving
+	// per-series order. Default 4.
+	Shards int `yaml:"shards,omitempty"`
+
+	// Queue is the in-memory queue settings.
+	Queue QueueConfig `yaml:"queue,omitempty"`
+
+	// Batch controls when a shard flushes its accumulation buffer.
+	Batch BatchConfig `yaml:"batch,omitempty"`
+
+	// Retry controls the retry behavior for retryable failures
+	// (5xx, 429, network errors).
+	Retry RetryConfig `yaml:"retry,omitempty"`
+
+	// FlushOnShutdown bounds the final flush when shutting down. Default 15s.
+	FlushOnShutdown model.Duration `yaml:"flush_on_shutdown,omitempty"`
+}
+
+// QueueConfig configures a single shard's queue.
+type QueueConfig struct {
+	// Capacity is the per-shard queue capacity in series. When full, new
+	// series are dropped (counted). Default 10000.
+	Capacity int `yaml:"capacity,omitempty"`
+}
+
+// BatchConfig controls batch flushing.
+type BatchConfig struct {
+	// Samples is the per-request sample threshold. Default 2000.
+	Samples int `yaml:"samples,omitempty"`
+	// Bytes is the per-request size estimate threshold (uncompressed).
+	// Default 4 MiB.
+	Bytes int `yaml:"bytes,omitempty"`
+	// FlushInterval is the maximum delay before a non-empty batch is sent.
+	// Default 5s.
+	FlushInterval model.Duration `yaml:"flush_interval,omitempty"`
+	// FlushJitter randomizes the flush phase per shard, up to this duration.
+	// Default 1s.
+	FlushJitter model.Duration `yaml:"flush_jitter,omitempty"`
+}
+
+// RetryConfig controls retries.
+type RetryConfig struct {
+	// Attempts is the total number of attempts (including the first).
+	// Default 3.
+	Attempts int `yaml:"attempts,omitempty"`
+	// MinBackoff is the initial backoff for retryable failures. Default 30ms.
+	MinBackoff model.Duration `yaml:"min_backoff,omitempty"`
+	// MaxBackoff caps the exponential backoff. Default 5s.
+	MaxBackoff model.Duration `yaml:"max_backoff,omitempty"`
+}
+
+func (c *RemoteWriteConfig) applyDefaults() {
+	if c.Timeout <= 0 {
+		c.Timeout = model.Duration(30 * time.Second)
+	}
+	if c.Shards <= 0 {
+		c.Shards = 4
+	}
+	if c.Queue.Capacity <= 0 {
+		c.Queue.Capacity = 10000
+	}
+	if c.Batch.Samples <= 0 {
+		c.Batch.Samples = 2000
+	}
+	if c.Batch.Bytes <= 0 {
+		c.Batch.Bytes = 4 << 20
+	}
+	if c.Batch.FlushInterval <= 0 {
+		c.Batch.FlushInterval = model.Duration(5 * time.Second)
+	}
+	if c.Batch.FlushJitter <= 0 {
+		c.Batch.FlushJitter = model.Duration(1 * time.Second)
+	}
+	if c.Retry.Attempts <= 0 {
+		c.Retry.Attempts = 3
+	}
+	if c.Retry.MinBackoff <= 0 {
+		c.Retry.MinBackoff = model.Duration(30 * time.Millisecond)
+	}
+	if c.Retry.MaxBackoff <= 0 {
+		c.Retry.MaxBackoff = model.Duration(5 * time.Second)
+	}
+	if c.FlushOnShutdown <= 0 {
+		c.FlushOnShutdown = model.Duration(15 * time.Second)
+	}
+}
+
+func (c *RemoteWriteConfig) validate() error {
+	if c.URL == "" {
+		return fmt.Errorf("remote_write.url is required")
+	}
+	u, err := url.Parse(c.URL)
+	if err != nil {
+		return fmt.Errorf("remote_write.url: %w", err)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return fmt.Errorf("remote_write.url: scheme must be http or https, got %q", u.Scheme)
+	}
+	if u.Host == "" {
+		return fmt.Errorf("remote_write.url: host is required")
+	}
+	for name := range c.Headers {
+		if _, ok := reservedHeaders[strings.ToLower(name)]; ok {
+			return fmt.Errorf("remote_write.headers: %q is a reserved header set by promwriter itself", name)
+		}
+	}
+	if c.Timeout <= 0 {
+		return fmt.Errorf("remote_write.timeout must be positive")
+	}
+	if c.Shards > 128 {
+		return fmt.Errorf("remote_write.shards must be at most 128")
+	}
+	if c.Batch.Samples <= 0 || c.Batch.Bytes <= 0 {
+		return fmt.Errorf("remote_write.batch.samples and remote_write.batch.bytes must be positive")
+	}
+	if c.Batch.FlushJitter > c.Batch.FlushInterval {
+		return fmt.Errorf("remote_write.batch.flush_jitter must not exceed flush_interval")
+	}
+	if c.Queue.Capacity < 16 {
+		return fmt.Errorf("remote_write.queue.capacity must be at least 16")
+	}
+	if c.Retry.Attempts < 1 {
+		return fmt.Errorf("remote_write.retry.attempts must be at least 1")
+	}
+	if c.Retry.MinBackoff > c.Retry.MaxBackoff {
+		return fmt.Errorf("remote_write.retry.min_backoff must not exceed max_backoff")
+	}
+	return nil
+}

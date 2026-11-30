@@ -26,6 +26,10 @@ profile.cov
 go.work
 go.work.sum
 
+# Build artifacts
+bin/
+dist/
+
 # env file
 .env
 
