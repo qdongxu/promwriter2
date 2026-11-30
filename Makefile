@@ -58,7 +58,7 @@ release: ## 发布：检查(main/干净/与远端一致/HEAD有tag) → 全平�
 		tar -czf dist/$$name.tar.gz -C dist $$name; \
 		rm -rf dist/$$name; \
 	done; \
-	cd dist && shasum -a 256 *.tar.gz > SHA256SUMS; \
+	( cd dist && shasum -a 256 *.tar.gz > SHA256SUMS ); \
 	echo; \
 	ls -lh dist/
 
