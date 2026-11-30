@@ -135,7 +135,7 @@ func newEnv(t *testing.T) *testEnv {
 	cfg := &config.RemoteWriteConfig{
 		URL:    cap.srv.URL,
 		Shards: 1,
-		Queue:  config.QueueConfig{Capacity: 10000},
+		Queue:  config.QueueConfig{MaxPendingSamples: 10000},
 		Batch: config.BatchConfig{
 			Samples:       1, // flush on every shard Add
 			Bytes:         1 << 30,
@@ -178,7 +178,7 @@ func TestAppendTargetLabelsWinByDefault(t *testing.T) {
 	e := newEnv(t)
 	defer e.close(t)
 
-	app := e.sink.NewAppender(baseParams())
+	app := e.sink.NewAppender(context.Background(), baseParams())
 	// Exposed labels conflict with target job; default behavior: target wins,
 	// exposed value moves to exported_job.
 	err := app.OnSample(lb("__name__", "m_a", "job", "exposed_job"), 1, 1700000000000, true, nil)
@@ -208,7 +208,7 @@ func TestAppendHonorLabelsKeepsExposed(t *testing.T) {
 
 	p := baseParams()
 	p.HonorLabels = true
-	app := e.sink.NewAppender(p)
+	app := e.sink.NewAppender(context.Background(), p)
 	err := app.OnSample(lb("__name__", "m_a", "job", "exposed_job"), 1, 1700000000000, true, nil)
 	if err != nil {
 		t.Fatalf("OnSample: %v", err)
@@ -225,7 +225,7 @@ func TestAppendExportedCollisionPrefix(t *testing.T) {
 	e := newEnv(t)
 	defer e.close(t)
 
-	app := e.sink.NewAppender(baseParams())
+	app := e.sink.NewAppender(context.Background(), baseParams())
 	// Both job and exported_job exist: the exposed job value must move past
 	// the existing exported_job to exported_exported_job.
 	err := app.OnSample(lb("__name__", "m_a", "job", "jx", "exported_job", "ey"), 1, 1700000000000, true, nil)
@@ -245,7 +245,7 @@ func TestAppendHonorTimestampsFalseUsesScrapeStart(t *testing.T) {
 
 	p := baseParams()
 	p.HonorTimestamps = false
-	app := e.sink.NewAppender(p)
+	app := e.sink.NewAppender(context.Background(), p)
 	err := app.OnSample(lb("__name__", "m_a"), 1, 12345, true, nil)
 	if err != nil {
 		t.Fatalf("OnSample: %v", err)
@@ -267,7 +267,7 @@ func TestAppendMetricRelabelApplied(t *testing.T) {
 		{SourceLabels: []string{"__name__"}, Regex: &promrelabel.MultiLineRegex{S: "dropme.*"}, Action: "drop"},
 		{TargetLabel: "team", Replacement: strp("infra"), Action: "replace"},
 	})
-	app := e.sink.NewAppender(p)
+	app := e.sink.NewAppender(context.Background(), p)
 	if err := app.OnSample(lb("__name__", "dropme_total"), 1, 1, true, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -298,7 +298,7 @@ func TestAppendExternalLabels(t *testing.T) {
 	reg := prometheus.NewRegistry()
 	metrics := observation.New(reg)
 	cfg := &config.RemoteWriteConfig{
-		URL: cap.srv.URL, Shards: 1, Queue: config.QueueConfig{Capacity: 100},
+		URL: cap.srv.URL, Shards: 1, Queue: config.QueueConfig{MaxPendingSamples: 100},
 		Batch:  config.BatchConfig{Samples: 1, Bytes: 1 << 30, FlushInterval: model.Duration(5 * time.Second)},
 		Retry:  config.RetryConfig{Attempts: 1},
 		Timeout: model.Duration(30 * time.Second),
@@ -306,7 +306,7 @@ func TestAppendExternalLabels(t *testing.T) {
 	s, _ := sender.New(cfg, metrics, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	snk := NewSink(s, lb("env", "prod", "monitor", "pw"), metrics, slog.New(slog.NewTextHandler(io.Discard, nil)))
 
-	app := snk.NewAppender(baseParams())
+	app := snk.NewAppender(context.Background(), baseParams())
 	// env conflicts with an exposed label: series value must win.
 	_ = app.OnSample(lb("__name__", "m_a", "env", "dev"), 1, 1, true, nil)
 	// m_b gets both external labels.
@@ -327,7 +327,7 @@ func TestAppendLimits(t *testing.T) {
 
 	p := baseParams()
 	p.Limits.SampleLimit = 2
-	app := e.sink.NewAppender(p)
+	app := e.sink.NewAppender(context.Background(), p)
 	if err := app.OnSample(lb("__name__", "m_a"), 1, 1, true, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -343,7 +343,7 @@ func TestAppendLimits(t *testing.T) {
 	// label_limit fires on the post-relabel label count.
 	p2 := baseParams()
 	p2.Limits.LabelLimit = 3 // __name__ + job + instance + code = 4
-	app2 := e.sink.NewAppender(p2)
+	app2 := e.sink.NewAppender(context.Background(), p2)
 	err = app2.OnSample(lb("__name__", "m_a", "code", "x"), 1, 1, true, nil)
 	if err == nil || !contains(err.Error(), "label_limit") {
 		t.Fatalf("err = %v, want label_limit", err)
@@ -355,7 +355,7 @@ func TestRollbackDropsTailAndCounts(t *testing.T) {
 	e := newEnv(t)
 	defer e.close(t)
 
-	app := e.sink.NewAppender(baseParams())
+	app := e.sink.NewAppender(context.Background(), baseParams())
 	_ = app.OnSample(lb("__name__", "m_a"), 1, 1, true, nil)
 	_ = app.OnSample(lb("__name__", "m_b"), 2, 1, true, nil)
 	app.Rollback()
@@ -375,14 +375,14 @@ func TestCommitStalenessDiff(t *testing.T) {
 	defer e.close(t)
 
 	p := baseParams()
-	app := e.sink.NewAppender(p)
+	app := e.sink.NewAppender(context.Background(), p)
 	// No explicit timestamps: these series participate in staleness diffing.
 	_ = app.OnSample(lb("__name__", "m_a", "l", "1"), 1, 1700000000000, false, nil)
 	_ = app.OnSample(lb("__name__", "m_b"), 2, 1700000000000, false, nil)
 	app.Commit()
 
 	// Next scrape drops m_a: a StaleNaN must be emitted for it.
-	app2 := e.sink.NewAppender(p)
+	app2 := e.sink.NewAppender(context.Background(), p)
 	_ = app2.OnSample(lb("__name__", "m_b"), 3, 1700000005000, false, nil)
 	app2.Commit()
 
@@ -432,11 +432,11 @@ func TestCommitNoStalenessForExplicitTSSeries(t *testing.T) {
 
 	// Default: series carrying explicit timestamps are not staleness-marked.
 	p := baseParams() // HonorTimestamps=true, samples carry explicit TS
-	app := e.sink.NewAppender(p)
+	app := e.sink.NewAppender(context.Background(), p)
 	_ = app.OnSample(lb("__name__", "m_explicit"), 1, 1700000000000, true, nil)
 	app.Commit()
 
-	app2 := e.sink.NewAppender(p)
+	app2 := e.sink.NewAppender(context.Background(), p)
 	_ = app2.OnSample(lb("__name__", "m_other"), 2, 1700000005000, true, nil)
 	app2.Commit()
 
@@ -458,10 +458,10 @@ func TestCommitNoStalenessForExplicitTSSeries(t *testing.T) {
 	defer e2.close(t)
 	p2 := baseParams()
 	p2.TrackTimestampsStaleness = true
-	a1 := e2.sink.NewAppender(p2)
+	a1 := e2.sink.NewAppender(context.Background(), p2)
 	_ = a1.OnSample(lb("__name__", "m_explicit"), 1, 1700000000000, true, nil)
 	a1.Commit()
-	a2 := e2.sink.NewAppender(p2)
+	a2 := e2.sink.NewAppender(context.Background(), p2)
 	_ = a2.OnSample(lb("__name__", "m_other"), 2, 1700000005000, true, nil)
 	a2.Commit()
 
@@ -490,7 +490,7 @@ func TestWatermarkFlushMidScrape(t *testing.T) {
 	e := newEnv(t)
 	defer e.close(t)
 
-	app := e.sink.NewAppender(baseParams())
+	app := e.sink.NewAppender(context.Background(), baseParams())
 	// More than WatermarkSamples (1000) samples for one series: the
 	// watermark must flush mid-scrape, all samples must survive (merged by
 	// the batcher into one series with sorted samples).
@@ -538,7 +538,7 @@ func TestMetadataAttachedByFamily(t *testing.T) {
 	e := newEnv(t)
 	defer e.close(t)
 
-	app := e.sink.NewAppender(baseParams())
+	app := e.sink.NewAppender(context.Background(), baseParams())
 	app.OnMetadata("m_a", parser.Metadata{Type: model.MetricTypeCounter})
 	app.OnMetadata("m_a", parser.Metadata{Help: "help text"})
 	_ = app.OnSample(lb("__name__", "m_a"), 1, 1, true, nil)

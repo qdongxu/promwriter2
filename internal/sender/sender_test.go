@@ -54,7 +54,7 @@ func rwCfg(url string, mutate func(*config.RemoteWriteConfig)) *config.RemoteWri
 		Headers: map[string]string{"X-Custom": "v1"},
 		Timeout: model.Duration(30 * time.Second),
 		Shards:  4,
-		Queue:   config.QueueConfig{Capacity: 10000},
+		Queue:  config.QueueConfig{MaxPendingSamples: 10000},
 		Batch: config.BatchConfig{
 			Samples:       2000,
 			Bytes:         4 << 20,
@@ -353,7 +353,7 @@ func TestSenderReservedHeadersAndDelivery(t *testing.T) {
 		t.Fatalf("New: %v", err)
 	}
 
-	ok := s.Add(seriesOf("e2e_metric", parser.Sample{Value: 42, Timestamp: 1700000000000}))
+	ok := s.Add(context.Background(), seriesOf("e2e_metric", parser.Sample{Value: 42, Timestamp: 1700000000000}))
 	if !ok {
 		t.Fatal("Add returned false")
 	}
@@ -457,30 +457,52 @@ func TestClientRetriesExhaustedDrops(t *testing.T) {
 	}
 }
 
-func TestShardQueueEvictsOldest(t *testing.T) {
-	// White-box, no worker: the queue is purely a buffer, so eviction is
-	// fully deterministic.
+func TestShardBackpressure(t *testing.T) {
+	// White-box, no worker: the queue is purely a buffer. While the breaker
+	// is closed a full queue blocks the producer (backpressure) until its
+	// context gives up or room appears — queued data is never silently
+	// evicted. With the breaker open the add fails fast.
 	m := newTestMetrics()
 	cfg := rwCfg("http://unused.invalid", func(c *config.RemoteWriteConfig) {
-		c.Queue.Capacity = 4
+		c.Queue.MaxPendingSamples = 4
 	})
 	sh := newShard(0, cfg, nil, m, testLogger())
-	for i := 0; i < 10; i++ {
-		if !sh.add(seriesOf("evict_metric", parser.Sample{Value: float64(i), Timestamp: int64(i)})) {
-			t.Fatalf("add %d: must be accepted (the new series is never the victim)", i)
+	for i := 0; i < 4; i++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		ok := sh.add(ctx, seriesOf("bp_metric", parser.Sample{Value: float64(i), Timestamp: int64(i)}))
+		cancel()
+		if !ok {
+			t.Fatalf("add %d: must be accepted", i)
 		}
 	}
 	if len(sh.queue) != 4 {
-		t.Fatalf("queue len = %d, want 4 (capacity)", len(sh.queue))
+		t.Fatalf("queue len = %d, want 4 (budget)", len(sh.queue))
 	}
-	for want := 6; want <= 9; want++ {
-		got := <-sh.queue
-		if v := got.Samples[0].Value; v != float64(want) {
-			t.Errorf("queued value = %v, want %d (queue must hold the newest series)", v, want)
-		}
+
+	// Queue full, breaker closed: the producer waits, then gives up on ctx
+	// cancellation and the drop is counted queue_full.
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if sh.add(ctx, seriesOf("bp_metric", parser.Sample{Value: 99, Timestamp: 99})) {
+		t.Fatalf("add past budget with no worker must fail after waiting")
 	}
-	if n := testutil.ToFloat64(m.DroppedSamples.WithLabelValues("queue_full")); n != 6 {
-		t.Errorf("queue_full dropped = %v, want 6 (one sample per evicted series)", n)
+	if elapsed := time.Since(start); elapsed < 40*time.Millisecond {
+		t.Errorf("add returned after %v; it must have waited for the worker, not dropped instantly", elapsed)
+	}
+	if n := testutil.ToFloat64(m.DroppedSamples.WithLabelValues("queue_full")); n != 1 {
+		t.Errorf("queue_full dropped = %v, want 1", n)
+	}
+
+	// Breaker open (environment error): fail fast, no waiting.
+	sh.open.Store(true)
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel2()
+	if sh.add(ctx2, seriesOf("bp_metric", parser.Sample{Value: 100, Timestamp: 100})) {
+		t.Fatalf("add with breaker open must be dropped immediately")
+	}
+	if n := testutil.ToFloat64(m.DroppedSamples.WithLabelValues("breaker_open")); n != 1 {
+		t.Errorf("breaker_open dropped = %v, want 1", n)
 	}
 }
 
@@ -514,7 +536,7 @@ func TestSenderBreakerDropsAndRecovers(t *testing.T) {
 
 	cfg := rwCfg(srv.URL, func(c *config.RemoteWriteConfig) {
 		c.Shards = 1
-		c.Queue.Capacity = 8
+		c.Queue.MaxPendingSamples = 8
 		c.Batch.Samples = 1 << 30 // no threshold flush
 		c.Batch.Bytes = 1 << 30
 		c.Batch.FlushInterval = model.Duration(10 * time.Millisecond)
@@ -532,38 +554,49 @@ func TestSenderBreakerDropsAndRecovers(t *testing.T) {
 	}
 	defer s.Close(context.Background())
 
-	// During the outage the queue overflows (evict-oldest, never drop-new)
-	// while the worker is blocked in Send.
+	// During the outage the worker is blocked in Send; the queue briefly
+	// backpressures the producers, then two failed flushes open the breaker
+	// and everything queued is dropped (fail fast, no accumulation).
 	for i := 0; i < 40; i++ {
-		if !s.Add(seriesOf("breaker_metric", parser.Sample{Value: float64(i), Timestamp: int64(i)})) {
-			t.Fatalf("add %d: must be accepted (evict-oldest)", i)
-		}
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		s.Add(ctx, seriesOf("breaker_metric", parser.Sample{Value: float64(i), Timestamp: int64(i)}))
+		cancel()
 		time.Sleep(2 * time.Millisecond)
 	}
-	if n := testutil.ToFloat64(m.DroppedSamples.WithLabelValues("queue_full")); n < 1 {
-		t.Errorf("queue_full dropped = %v, want >= 1 (queue must have overflowed)", n)
-	}
 
-	// Let two flushes fail so the breaker opens, then feed it more data:
-	// probes attempt it once (fail fast) and it is dropped — counted by
-	// the client as retries_exhausted — never hoarded.
+	// Let the breaker open, then feed it more data: with the breaker open
+	// the adds fail fast (counted breaker_open) — data is never hoarded.
 	time.Sleep(400 * time.Millisecond)
 	for i := 40; i < 45; i++ {
-		s.Add(seriesOf("breaker_metric", parser.Sample{Value: float64(i), Timestamp: int64(i)}))
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		s.Add(ctx, seriesOf("breaker_metric", parser.Sample{Value: float64(i), Timestamp: int64(i)}))
+		cancel()
 		time.Sleep(2 * time.Millisecond)
 	}
-	time.Sleep(200 * time.Millisecond)
-	if n := testutil.ToFloat64(m.DroppedSamples.WithLabelValues("retries_exhausted")); n < 3 {
-		t.Errorf("retries_exhausted = %v, want >= 3 (two failed flushes + at least one failed probe; data during outage must be attempted once and dropped, not hoarded)", n)
+	time.Sleep(100 * time.Millisecond)
+	if n := testutil.ToFloat64(m.DroppedSamples.WithLabelValues("retries_exhausted")); n < 2 {
+		t.Errorf("retries_exhausted = %v, want >= 2 (the two breaker-opening flush attempts)", n)
+	}
+	if n := testutil.ToFloat64(m.DroppedSamples.WithLabelValues("breaker_open")); n < 1 {
+		t.Errorf("breaker_open = %v, want >= 1 (queued data dropped at open + fail-fast adds)", n)
 	}
 
-	// End the outage; fresh data must be delivered by a probe shortly
-	// after, closing the breaker.
+	// End the outage; the next probe delivers fresh data and closes the
+	// breaker, after which adds are accepted again.
 	close(block)
-	if !s.Add(seriesOf("breaker_metric", parser.Sample{Value: 100, Timestamp: 100})) {
-		t.Fatalf("post-recovery add must be accepted")
-	}
 	deadline := time.Now().Add(3 * time.Second)
+	for {
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		accepted := s.Add(ctx, seriesOf("breaker_metric", parser.Sample{Value: 100, Timestamp: 100}))
+		cancel()
+		if accepted {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("breaker did not recover within 3s of the outage ending")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	for {
 		mu.Lock()
 		max := -1.0

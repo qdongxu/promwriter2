@@ -58,9 +58,14 @@ type RemoteWriteConfig struct {
 
 // QueueConfig configures a single shard's queue.
 type QueueConfig struct {
-	// Capacity is the per-shard queue capacity in series. When full, new
-	// series are dropped (counted). Default 10000.
-	Capacity int `yaml:"capacity,omitempty"`
+	// MaxPendingSamples is the per-shard budget in samples for data queued
+	// but not yet handed to the batcher. While the remote is healthy the
+	// queue acts as a shock absorber for scrape bursts: a full queue
+	// back-pressures the producers (scrapes slow down, no data is lost)
+	// instead of dropping. Data is only dropped when the circuit breaker
+	// confirms a failing remote (fail fast) or the producer gives up
+	// (scrape timeout/shutdown). Default 50000 (per shard).
+	MaxPendingSamples int `yaml:"max_pending_samples,omitempty"`
 }
 
 // BatchConfig controls batch flushing.
@@ -101,8 +106,8 @@ func (c *RemoteWriteConfig) applyDefaults() {
 	if c.Shards <= 0 {
 		c.Shards = 4
 	}
-	if c.Queue.Capacity <= 0 {
-		c.Queue.Capacity = 10000
+	if c.Queue.MaxPendingSamples <= 0 {
+		c.Queue.MaxPendingSamples = 50000
 	}
 	if c.Batch.Samples <= 0 {
 		c.Batch.Samples = 2000
@@ -178,8 +183,8 @@ func (c *RemoteWriteConfig) validate() error {
 	if c.Batch.FlushJitter > c.Batch.FlushInterval {
 		return fmt.Errorf("remote_write.batch.flush_jitter must not exceed flush_interval")
 	}
-	if c.Queue.Capacity < 16 {
-		return fmt.Errorf("remote_write.queue.capacity must be at least 16")
+	if c.Queue.MaxPendingSamples < 256 {
+		return fmt.Errorf("remote_write.queue.max_pending_samples must be at least 256")
 	}
 	if c.Retry.Attempts < 1 {
 		return fmt.Errorf("remote_write.retry.attempts must be at least 1")

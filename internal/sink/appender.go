@@ -5,6 +5,7 @@
 package sink
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
 	"sort"
@@ -96,8 +97,9 @@ type batchEntry struct {
 // sender. Rollback discards the un-flushed tail (lossy direction: partial
 // scrapes that already flushed survive).
 type Appender struct {
-	sink   *Sink
-	params AppenderParams
+	sink    *Sink
+	params  AppenderParams
+	dataCtx context.Context // scrape ctx: bounds backpressure waits in flush
 
 	batch   map[uint64][]*batchEntry // label hash → entries (slice for collision safety)
 	nSample int
@@ -114,11 +116,14 @@ type Appender struct {
 	finished bool
 }
 
-// NewAppender starts a scrape transaction.
-func (s *Sink) NewAppender(p AppenderParams) *Appender {
+// NewAppender starts a scrape transaction. ctx is the scrape context: when
+// the remote write queue is full the flush blocks (backpressure) until the
+// sender makes room or ctx is done (scrape timeout cancels the wait).
+func (s *Sink) NewAppender(ctx context.Context, p AppenderParams) *Appender {
 	return &Appender{
 		sink:    s,
 		params:  p,
+		dataCtx: ctx,
 		batch:   map[uint64][]*batchEntry{},
 		meta:    map[string]parser.Metadata{},
 		cur:     map[uint64]trackedSeries{},
@@ -328,7 +333,8 @@ func (a *Appender) checkLimits(final labels.Labels) error {
 	return nil
 }
 
-// flush sends the micro-batch to the sender.
+// flush sends the micro-batch to the sender. It can block on backpressure
+// (healthy remote, full queue); the scrape context bounds the wait.
 func (a *Appender) flush() {
 	if len(a.batch) == 0 {
 		return
@@ -336,7 +342,7 @@ func (a *Appender) flush() {
 	for h, entries := range a.batch {
 		for _, e := range entries {
 			md := a.familyMetadata(e.labels)
-			ok := a.sink.sender.Add(parser.Series{
+			ok := a.sink.sender.Add(a.dataCtx, parser.Series{
 				Labels:    e.labels,
 				Samples:   e.samples,
 				Exemplars: e.exemplars,
@@ -378,7 +384,7 @@ func (a *Appender) Commit() {
 		for h, prev := range a.tracker.series {
 			if _, ok := a.cur[h]; !ok {
 				if !prev.explicitTS || a.params.TrackTimestampsStaleness {
-					a.sink.Emit(prev.labels, StaleNaN, a.params.ScrapeStartTS)
+					a.sink.Emit(a.dataCtx, prev.labels, StaleNaN, a.params.ScrapeStartTS)
 				}
 			}
 		}
@@ -412,8 +418,10 @@ func (a *Appender) Stats() Stats { return a.stats }
 
 // Emit sends a single sample directly, bypassing metric relabeling and
 // limits (used for health report samples and staleness markers). External
-// labels are applied (they never override).
-func (s *Sink) Emit(lset labels.Labels, v float64, ts int64) {
+// labels are applied (they never override). ctx bounds the backpressure
+// wait; pass a long-lived context (e.g. the pool's) for samples that must
+// survive a failed scrape (up=0).
+func (s *Sink) Emit(ctx context.Context, lset labels.Labels, v float64, ts int64) {
 	final := lset
 	if s.externalLabels.Len() > 0 {
 		var lb labels.Builder
@@ -425,7 +433,7 @@ func (s *Sink) Emit(lset labels.Labels, v float64, ts int64) {
 		})
 		final = lb.Labels()
 	}
-	s.sender.Add(parser.Series{
+	s.sender.Add(ctx, parser.Series{
 		Labels:  final,
 		Samples: []parser.Sample{{Value: v, Timestamp: ts}},
 	})

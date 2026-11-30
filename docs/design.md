@@ -158,15 +158,19 @@ socket ──► gzip.Reader ──► bufio 窗口(256KB) ──► 自研流�
   Commit()                                           // scrape 成功：冲掉残余 + staleness diff + tracker 更新
   Rollback()                                         // scrape 失败：丢弃未 flush 尾巴 + 计数
   ```
-  处理链：`OnSample` → labelPipeline（target 标签 honor 合并 + VM metric relabel（LRU 缓存，relabel 后为空 = drop，计数）+ external_labels 缺省注入（不覆盖已有））→ label limits（`sample_limit`/`label_limit`/名称长度/值长度，**顺序对齐原生：metric relabel 之后计数**，超限整次 scrape 失败）→ 微批缓冲（哈希分桶，碰撞安全）→ 达水位线（1000 条）即 `sender.Add(Series)` 转发（非阻塞）。
-- 水位线转发：**转发延迟与 scrape 总时长解耦**，不等整次 scrape 结束。`Rollback` 只能丢"尚未转发的尾巴"，已转发部分存活（偏差见 §8）。Commit 时的 staleness diff：上轮存在、本轮缺失的 series（仅非显式时间戳，或 `track_timestamps_staleness`）→ 追发 StaleNaN。
+  处理链：`OnSample` → labelPipeline（target 标签 honor 合并 + VM metric relabel（LRU 缓存，relabel 后为空 = drop，计数）+ external_labels 缺省注入（不覆盖已有））→ label limits（`sample_limit`/`label_limit`/名称长度/值长度，**顺序对齐原生：metric relabel 之后计数**，超限整次 scrape 失败）→ 微批缓冲（哈希分桶，碰撞安全）→ 达水位线（1000 条）即 `sender.Add(ctx, Series)` 转发。转发可阻塞：**队列满且远端健康时等待（背压）**，等待由 scrape ctx 约束——背压传导到下载与解析（读 socket 停滞），远端恢复即自动疏通，超时则该轮失败（prom 同语义）。
+- 水位线转发：**转发延迟与 scrape 总时长解耦**，不等整次 scrape 结束。`Rollback` 只能丢"尚未转发的尾巴"，已转发部分存活（偏差见 §8）。Commit 时的 staleness diff：上轮存在、本轮缺失的 series（仅非显式时间戳，或 `track_timestamps_staleness`）→ 追发 StaleNaN（用 scrape ctx；目标移除/reload 的停机标记用不受 pool 取消影响的 15s 限时 ctx）。
 - `tracker.go`：per-target series 追踪（staleness diff 的"上轮集合"），上限 100000 条/目标（超限随机子集退化，见 §6）。
 - `staleness.go`：`StaleNaN` 常量（IEEE754 特定位型，prom 同款）。
+- 健康报告（`Emit`）用 pool 级 ctx：抓取超时（scrape ctx 已死）后 up=0 仍能送达。
 
 ### 4.7 internal/sender —— RW2 发送端（自研，无降级）
 
-- `shards.go`：N 个 shard，每个 = 有界队列 + 单 worker 串行发送。分片 = `fnv64(最终 labels) % N`——同 series 恒落同 shard，**series 内样本序天然保证**（规范要求），不同 series 并行。队列元素 = series（一组标签 + 该轮抓取中它的样本）。队列满时**弹出最老的给新数据腾位**（丢老保新，`queue_full` 计数）：中断恢复后远端往往已越过积压数据的时间戳（out of order 拒绝），保留最新数据恢复最快。
-- **熔断器（per shard）**：连续 2 次 flush 未被 2xx 确认 → 打开——清空队列与在途批（`breaker_open` 计数），停止常规 flush；此后每 `retry.probe_interval`（默认 2s）把探测周期内新到的数据打成一个批发送一次：成功即关闭熔断恢复正常，失败即丢弃该批。**fail fast + 探测恢复**：中断期间零积压、不轰远端；探测用的是新鲜数据，对 OOO 拒绝场景自愈（远端一接受就恢复）。
+- `shards.go`：N 个 shard，每个 = 有界队列 + 单 worker 串行发送。分片 = `fnv64(最终 labels) % N`——同 series 恒落同 shard，**series 内样本序天然保证**（规范要求），不同 series 并行。队列元素 = series（一组标签 + 该轮抓取中它的样本），预算按**样本数**计（`queue.max_pending_samples`，默认每 shard 50000，chan 槽位 = 预算，多样本 series 由原子计数兜住内存上界）。
+- **队列语义（突发 vs 故障二分）**：
+  - **正常突发（远端健康，队列满）→ 背压不丢**：`Add` 阻塞等待 worker 腾位（每 20ms 重查熔断态），等待可被生产者 ctx（scrape 超时）与停机打断，放弃才计 `queue_full`。背压一路传导到 socket 读——抓取变慢（`scrape_duration_seconds` 可见）、数据零丢失。突发型大目标（KSM 单轮 20-30MB ≈ 20 万样本）由预算整体吸收：4 shard × 50000 = 20 万样本 ≈ 40-50MB 瞬时内存，不触发背压。
+  - **环境故障（熔断打开）→ fail fast**：`Add` 立即丢弃（`breaker_open` 计数），零积压零阻塞。
+- **熔断器（per shard）**：连续 2 次 flush 未被 2xx 确认 → 打开——清空队列与在途批（`breaker_open` 计数），停止常规 flush 与入队；此后每 `retry.probe_interval`（默认 2s）探测一次：有积压数据（停机路径等边缘）打批发送，**无数据则发空请求探活**（Prometheus 对空写返回 2xx；空探活是必须的——fail fast 丢弃会饿死队列，恢复不能依赖新数据流入）。成功即关闭熔断恢复正常，失败即丢弃。**fail fast + 探测恢复**：中断期间零积压、不轰远端；探测对 OOO 拒绝场景自愈（远端一接受就恢复，新数据时间戳必然新于中断前）。
 - `batch.go`：每请求独立 `writev2.SymbolsTable`（`SymbolizeLabels` 自动去重、首元素空串、labels 字典序——规范 MUST）；float 与 histogram 拆成不同 TimeSeries（规范 MUST NOT 混装）；批内按系列归并排序；samples 按时间戳升序（规范 MUST）。批触发三条件（任一满足即发）：样本数（默认 2000）/ 序列化估算字节（默认 4MiB）/ `flush_interval + rand[0, flush_jitter)`。
 - `client.go`：单次 POST = snappy(protobuf) body + 4 个保留头：
   - `Content-Type: application/x-protobuf;proto=io.prometheus.write.v2.Request`
@@ -204,7 +208,7 @@ socket ──► gzip.Reader ──► bufio 窗口(256KB) ──► 自研流�
 | 解析窗口 | N_target × 256KB | 每 loop 一个 `bufio.Reader`；超长行动态扩（单行上限 16MiB） |
 | gzip 解压窗口 | N_target × 32KB | gzip 格式固有滑窗 |
 | sink 微批 | N_target × 水位线(1000) × ~150B | OnSample 到转发之间的在途样本 |
-| shard 队列 | N_shard × 队列容量(默认 10000 series) | 有界，满则弹最老（丢老保新）；熔断打开时清空（有损设计） |
+| shard 队列 | N_shard × max_pending_samples（默认 50000/片，~200B/样本 ≈ 40MB 总） | 有界，预算按样本计；满时远端健康→背压等待、熔断打开→清空（有损设计） |
 | 在途 HTTP 批 | N_shard × 1 × ≤4MiB | 正在 snappy/发送中的请求 |
 | staleness tracker | N_target × min(系列数, 100000) × ~200B | per-target 上轮 series 集合；超上限随机子集退化（偏差可接受） |
 | series/relabel/metadata 缓存 | 有界 LRU（10000/10000/100000） | 三个缓存各自独立上限 |
@@ -216,7 +220,7 @@ socket ──► gzip.Reader ──► bufio 窗口(256KB) ──► 自研流�
 ## 7. 有损语义（与 vmagent 的核心差异）
 
 - 无 WAL、无磁盘、无断点续传：进程重启期间的数据不可恢复。
-- 丢弃点全景（全部计数上报 `promwriter_dropped_samples_total`）：`queue_full`（shard 队列满弹出的最老 series）、`breaker_open`（熔断打开时清空的积压 + 探测失败周期丢弃）、`out_of_order`/`duplicate`（4xx 按响应体分类）、`non_retryable`（其余 4xx）、`retries_exhausted`（重试耗尽）、`scrape_rollback`（scrape 失败丢未转发尾巴）。body_size_limit 超限属 scrape 错误（up=0 + scrape_errors_total），relabel drop 属正常功能（PostRelabel 统计可见），不计入 dropped。**设计取向**：中断期间丢老保新 + fail fast，恢复后从最新数据接上——不重放注定被远端按 out of order 拒绝的历史。
+- 丢弃点全景（全部计数上报 `promwriter_dropped_samples_total`）：`queue_full`（背压等待到生产者放弃——scrape 超时/停机中断等待）、`breaker_open`（熔断打开时清空的积压 + fail fast 丢弃 + 探测失败丢弃）、`out_of_order`/`duplicate`（4xx 按响应体分类）、`non_retryable`（其余 4xx）、`retries_exhausted`（重试耗尽）、`scrape_rollback`（scrape 失败丢未转发尾巴）。body_size_limit 超限属 scrape 错误（up=0 + scrape_errors_total），relabel drop 属正常功能（PostRelabel 统计可见），不计入 dropped。**设计取向**：正常情况（远端健康）背压零丢失——突发被预算吸收、慢远端拖慢抓取而不是丢数据；环境故障（熔断确认）fail fast 快速丢弃，恢复后从最新数据接上——不重放注定被远端按 out of order 拒绝的历史。
 - staleness 标记（StaleNaN）**不丢**：原样透传，保证目标消失时远端能正确收敛序列。
 - 停机：收 SIGTERM/SIGINT → 停抓取（中止在途，Rollback）→ 尽力 flush ≤ `flush_on_shutdown`（默认 15s）→ 退出；未 flush 部分丢弃。reload（SIGHUP）同窗口停旧建新（停旧时发 staleness）。
 
@@ -267,7 +271,7 @@ remote_write:
       flush_jitter: 1s           # ④ 推送打散
     shards: 4                    # ④ 推送并发
     queue:
-      capacity: 10000            # shard 队列上限（series 计），满弹最老
+      max_pending_samples: 50000  # 每 shard 已入队样本预算；满时健康→背压不丢
     headers:
       X-Custom-Header: value     # 不得覆盖 4 个保留头
 
@@ -349,7 +353,7 @@ promwriter/                           # module promwriter（二进制名与 modu
 三个接口缝（契约面最小化）：
 1. discovery → scrape：`[]*Target`（Labels + SampleLabels + URL + interval/timeout + job 名）
 2. scrape → sink：`Appender{OnSample, OnMetadata, Commit, Rollback}`（parser 回调面 + 事务面，自研小接口）
-3. sink → sender：`Sender.Add(parser.Series) bool`（非阻塞，false=队列满）
+3. sink → sender：`Sender.Add(ctx, parser.Series) bool`（队列满且远端健康→阻塞背压，ctx 可中断；熔断打开→快速丢弃，均返回 false 计数）
 
 ---
 
@@ -381,7 +385,7 @@ promwriter/                           # module promwriter（二进制名与 modu
 - **流式窗口单测**（✅）：窗口边界、超长行扩窗（>256KB）、行跨块、gzip 手动解压、body_size_limit 断流时机。
 - **语义对齐语料**（✅ 部分覆盖）：honor_labels 合并（含 exported_ 碰撞链）、HonorTimestamps、limits 触发整次失败、staleness diff（显式 ts 例外 + TrackTimestampsStaleness）、Rollback 丢尾计数。**待补**：与 prom 原生 loop 的 golden 输出 diff。
 - **RW2 规范符合性**（✅）：symbol 表不变式（去重/首空串/refs 指向）、float 与 histogram 不混装、samples/exemplars 升序、exemplar 带 ts、保留头精确值、429 Retry-After、4xx 不重试、重试耗尽。
-- **有损边界**（✅）：队列满丢老保新（≤capacity）、熔断打开清空 + 探测周期丢弃、重试耗尽、Rollback 尾巴、`dropped_samples_total` 各 reason 计数（含 4xx 细分 out_of_order/duplicate）。
+- **有损边界**（✅）：背压等待可被 ctx 中断（queue_full）、熔断打开清空 + fail fast + 空探活恢复、重试耗尽、Rollback 尾巴、`dropped_samples_total` 各 reason 计数（含 4xx 细分 out_of_order/duplicate）。
 - **E2E 全链路**（✅）：httptest exporter → Pool/Loop/Fetcher/parser/sink/sender → httptest RW2 接收端；断言样本值/标签合并/up=1/metadata/第二轮到达/目标删除 StaleNaN/Stop 后停止增长。
 - **内存恒定基准**（待补）：持续抓取 GB 级 body，RSS 曲线平直（这是 v2 架构的验收项）。
 - **混沌**（待补）：接收端 5xx/429/慢/死、网络半开、超大 label、乱序 SD 更新。

@@ -92,7 +92,10 @@ func (l *Loop) scrapeOnce(start time.Time) {
 	}()
 
 	startTS := start.UnixMilli()
-	app := l.pool.sink.NewAppender(sink.AppenderParams{
+	ctx, cancel := context.WithTimeout(l.pool.ctx, l.target.Timeout)
+	defer cancel()
+
+	app := l.pool.sink.NewAppender(ctx, sink.AppenderParams{
 		Target:       l.target.SampleLabels,
 		TargetFP:     l.target.Labels.Hash(),
 		JobName:      l.target.JobName,
@@ -111,9 +114,6 @@ func (l *Loop) scrapeOnce(start time.Time) {
 		Tracker:       l.tracker,
 	})
 
-	ctx, cancel := context.WithTimeout(l.pool.ctx, l.target.Timeout)
-	defer cancel()
-
 	err := l.pool.fetcher.Scrape(ctx, l.target, startTS, app)
 	if err != nil {
 		app.Rollback()
@@ -121,7 +121,7 @@ func (l *Loop) scrapeOnce(start time.Time) {
 		app.Commit()
 	}
 
-	h := newHealth(l.pool.sink, l.pool.metrics, l.target.SampleLabels, l.target.JobName, startTS)
+	h := newHealth(l.pool.ctx, l.pool.sink, l.pool.metrics, l.target.SampleLabels, l.target.JobName, startTS)
 	h.Report(err, time.Since(start), app.Stats())
 
 	if err != nil {
@@ -145,12 +145,17 @@ func (l *Loop) stop(emitStaleness bool) {
 }
 
 // finish runs the stop path in the loop goroutine: optionally staleness-mark
-// everything the tracker remembers.
+// everything the tracker remembers. The marker emission uses a context that
+// ignores the pool cancellation (Stop cancels the pool ctx before the loops
+// finish) but is bounded, so a remote that cannot absorb the markers at
+// reload time delays it by at most 15s.
 func (l *Loop) finish() {
 	if l.staleOnStop.Load() {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(l.pool.ctx), 15*time.Second)
+		defer cancel()
 		now := time.Now().UnixMilli()
 		l.tracker.Range(func(lset labels.Labels) {
-			l.pool.sink.Emit(lset, sink.StaleNaN, now)
+			l.pool.sink.Emit(ctx, lset, sink.StaleNaN, now)
 		})
 	}
 }

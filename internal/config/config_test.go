@@ -160,8 +160,8 @@ remote_write:
 	if rw.Shards != 4 {
 		t.Errorf("rw shards default = %d", rw.Shards)
 	}
-	if rw.Queue.Capacity != 10000 {
-		t.Errorf("rw queue capacity default = %d", rw.Queue.Capacity)
+	if rw.Queue.MaxPendingSamples != 50000 {
+		t.Errorf("rw queue max_pending_samples default = %d", rw.Queue.MaxPendingSamples)
 	}
 	if rw.Batch.Samples != 2000 || rw.Batch.Bytes != 4<<20 {
 		t.Errorf("rw batch defaults = %d/%d", rw.Batch.Samples, rw.Batch.Bytes)

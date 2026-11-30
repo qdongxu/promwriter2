@@ -166,9 +166,11 @@ remote_write:
   # timeout: 30s              # 单次 POST 尝试超时
   # shards: 4                 # 并发推送 worker 数（同时在途请求上限）
   # queue:
-  #   capacity: 10000         # 每 shard 内存队列容量（元素=series：一组标签+
-  #                            # 该轮抓取中它的样本）；满则丢最老的给新的腾位，
-  #                            # 队列里永远是最新的数据
+  #   max_pending_samples: 50000
+  #                            # 每 shard 已入队未发送的样本预算。突发抓取
+  #                            # （如 kube-state-metrics 单轮 20-30MB）由它吸收：
+  #                            # 远端健康时队列满 → 背压等待抓取放慢（不丢数据），
+  #                            # 而不是丢弃。内存上界 ≈ 4 shard × 预算 × ~200B
   # batch:
   #   samples: 2000           # 每请求样本数阈值
   #   bytes: 4194304          # 每请求未压缩字节阈值（4MiB）
@@ -185,13 +187,17 @@ remote_write:
 # 附：错误恢复与可观测性速查
 #   抓取失败       → up=0，下一轮自动重试（promwriter_scrape_errors_total{job,reason}）
 #   接收端 5xx/断网 → 指数退避重试；429 尊重 Retry-After；4xx 直接丢弃
+#   突发抓取       → 队列吸收（max_pending_samples）；远端追不上时背压，
+#                    抓取放慢（scrape_duration 变长）而不是丢数据
 #   推送持续失败   → 熔断打开：不再积压，清空队列快速丢弃（fail fast），每
-#                    probe_interval 用最新数据探测一次远端，成功即恢复发送。
-#                    中断期间数据丢失是有损设计的一部分——恢复后从最新数据接上，
-#                    不重放注定被拒（out of order）的历史
-#   队列满/重试耗尽 → 丢弃并计数 promwriter_dropped_samples_total{reason=...}
-#                    reason ∈ {queue_full, breaker_open, non_retryable,
-#                    out_of_order, duplicate, retries_exhausted, scrape_rollback}
+#                    probe_interval 探测一次远端（有新数据用新数据，否则空
+#                    请求探活），成功即恢复发送。中断期间数据丢失是有损设计
+#                    的一部分——恢复后从最新数据接上，不重放注定被拒
+#                    （out of order）的历史
+#   丢弃计数       → promwriter_dropped_samples_total{reason=...}
+#                    reason ∈ {queue_full（背压等到放弃：抓取超时/停机）,
+#                    breaker_open, non_retryable, out_of_order, duplicate,
+#                    retries_exhausted, scrape_rollback}
 #   热加载         → SIGHUP 或 POST /-/reload；新配置校验失败时旧管线原样继续
 #   自观测         → -http.listen（默认 :9199）的 /metrics、/-/healthy、/-/ready
 # =============================================================================

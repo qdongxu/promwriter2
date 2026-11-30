@@ -156,7 +156,7 @@ func TestE2EFullChain(t *testing.T) {
 		URL:     recv.srv.URL,
 		Timeout: model.Duration(2 * time.Second),
 		Shards:  1,
-		Queue:   config.QueueConfig{Capacity: 256},
+		Queue:   config.QueueConfig{MaxPendingSamples: 256},
 		Batch: config.BatchConfig{
 			Samples:       1, // flush after every Add
 			Bytes:         4 << 20,

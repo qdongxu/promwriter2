@@ -1,6 +1,7 @@
 package scrape
 
 import (
+	"context"
 	"strings"
 	"time"
 
@@ -20,10 +21,11 @@ type Health struct {
 	base     labels.Labels // target labels (job, instance, ...)
 	jobName  string
 	startTS  int64 // ms, scrape start
+	ctx      context.Context // pool ctx: alive after a failed (timed-out) scrape
 }
 
-func newHealth(s *sink.Sink, metrics *observation.Metrics, base labels.Labels, jobName string, startTS int64) *Health {
-	return &Health{sink: s, metrics: metrics, base: base, jobName: jobName, startTS: startTS}
+func newHealth(ctx context.Context, s *sink.Sink, metrics *observation.Metrics, base labels.Labels, jobName string, startTS int64) *Health {
+	return &Health{sink: s, metrics: metrics, base: base, jobName: jobName, startTS: startTS, ctx: ctx}
 }
 
 // Report emits the health series after one scrape cycle. err == nil means the
@@ -57,7 +59,7 @@ func (h *Health) Report(err error, scrapeDuration time.Duration, stats sink.Stat
 
 func (h *Health) emit(b *labels.Builder, name string, v float64) {
 	b.Set(labels.MetricName, name)
-	h.sink.Emit(b.Labels(), v, h.startTS)
+	h.sink.Emit(h.ctx, b.Labels(), v, h.startTS)
 }
 
 // classifyError buckets a scrape error for promwriter_scrape_errors_total.
