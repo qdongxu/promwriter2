@@ -1,0 +1,418 @@
+# promwriter 设计文档
+
+> **文档状态（2026-12）**：本文档描述的设计已全部实现并通过验证——`go build ./...`、`go vet ./...`、`go test ./... -count=1` 全部通过，覆盖六个内部包的单元测试及端到端全链路集成测试。文档中的内存模型、控制参数与可靠性语义均与磁盘实现一一对应。
+
+promwriter 是基于 [Prometheus Remote Write 2.0 规范](https://prometheus.io/docs/specs/prw/remote_write_spec_2_0/) 的指标采集转发器。其数据通路为：从上游 Prometheus exporter 流式拉取指标，经 VM 扩展标签重写，以 Remote Write 2.0 协议推送到远端 Prometheus 的远程写入端点。
+
+各实现面的分工如下：
+
+- **抓取面**：复用 Prometheus 官方 Go module 的服务发现、配置解析与目标标签注入；抓取循环为本项目从零实现，以支持全链路流式处理。
+- **标签重写**：target 与 metric 两层 relabel 均由 VictoriaMetrics `lib/promrelabel` 执行，具备 vmagent 的全部扩展语法。
+- **推送面**：从零实现的 Remote Write 2.0 发送端。
+
+从零实现抓取循环的动因：Prometheus 原生抓取循环将解压后的完整响应体缓冲于 per-loop 内存（稳态占用等于该目标历史最大响应体）。对超大规模目标（kube-state-metrics、联邦端点、Prometheus 自身 /metrics，响应体可达数百 MB 至 GB 级），该内存模型不可控。流式抓取循环是本项目的核心实现目标，并非可选项。
+
+---
+
+## 1. 设计目标
+
+1. **流式抓取**：下载、解压、解析、转发四段重叠执行。单个目标无论响应体多大，内存占用恒定（解析窗口加在途批，与响应体总量无关）。
+2. **协议完整性**：完整实现 Remote Write 2.0 发送端（snappy + protobuf + 四个保留头 + 规范定义的重试语义）。仅支持 RW2，不提供降级路径，不保留相关配置项。
+3. **复用而非复制**：服务发现、scrape 配置解析、目标标签注入函数直接 import `github.com/prometheus/prometheus` 对应包；relabel 规则与执行使用 VM `lib/promrelabel`。流式文本解析器为本项目从零实现（VM protoparser 的回调经 ScheduleUnmarshalWork 并发乱序派发，不满足 RW2 对同一 series 的顺序要求，故弃用）。全部依赖仅 import，不复制任何源码。
+4. **配置兼容**：支持 Prometheus scrape 配置全集（全部服务发现机制、HTTP client 配置、limits、native histogram 相关字段），YAML 语法与原生一致，现有 scrape_configs 可直接迁移。
+5. **relabel 扩展**：target/metric 两层 relabel 均获得 vmagent 扩展能力。VM v1.157.0 实际支持的 action 集合：`if` 表达式、多行 regex（`|` 自动合并）、`replace_all`、`graphite`、`keep_if_contains`/`drop_if_contains`/`keep_if_equal`/`drop_if_equal`、`keepequal`/`dropequal`、`hashmod`、`labelmap`/`labelmap_all`、`labeldrop`/`labelkeep`、`lowercase`/`uppercase`。
+6. **有损可观测**：推送失败不落盘、不持久化；内存有界；溢出与重试耗尽即丢弃，全部丢弃按原因计数上报。
+7. **运行控制**：四个控制点——推送超时、批量大小、拉取并发（offset 打散）、推送并发（jitter 打散）。
+
+## 2. 非目标
+
+- 不支持 VictoriaMetrics 专属指标源（vmagent 的其他 ingestion 通道），仅处理 Prometheus 格式指标源。
+- 不实现 WAL、磁盘缓冲、断点续传。这是与 vmagent 的核心差异。
+- 不实现 Remote Write 1.0 发送。接收端不支持 RW2 时（返回 415），行为为报错、计数并输出诊断日志，不做任何自动降级。
+- 不实现全局去重、副本与 HA 聚合。
+- 当前版本不做 protobuf exposition 抓取（`PrometheusProto`）。该裁剪不产生兼容性问题，依据见 §8 协商说明。
+
+---
+
+## 3. 总体架构
+
+```
+┌───────────┐    ┌─────────────────────────────────────────────────────────────────┐
+│ YAML 配置  │◄───┤                          promwriter 进程                          │
+└───────────┘    │                                                                 │
+                  │  ┌────────────┐    ┌──────────────────┐                         │
+ reload(SIGHUP /  ┼─►│  config    │───►│  discovery       │ (prom 原生 SD 全集)      │
+ POST /-/reload)  │  │  节点手术   │    │  Manager.Run()   │                         │
+                  │  └─────┬──────┘    └────────┬─────────┘                         │
+                  │        │ prom cfg          │ SyncCh: map[job][]targetgroup.Group│
+                  │        │ + ParsedConfigs×2 ▼                                   │
+                  │        │            ┌─────────────────────┐                     │
+                  │        │            │  target.go          │                     │
+                  │        │            │  PopulateDiscovered-│                     │
+                  │        │            │  Labels + VM relabel │                     │
+                  │        │            │  + PopulateLabels   │                     │
+                  │        │            └────────┬────────────┘                     │
+                  │        │                     │ []*Target（最终标签+URL+周期）    │
+                  │        │                     ▼                                   │
+                  │        │            ┌─────────────────────┐   流式抓取循环        │
+                  │        │            │  scrape engine（内建）│  ┌───────────────┐  │
+                  │        │            │  pool: offset 调度   │─►│ loop(每 target)│  │
+                  │        │            └─────────────────────┘  │  fetch         │  │
+                  │        │                                     │  socket→gunzip │  │
+                  │        │                                     │  →窗口→行解析   │  │
+                  │        │                                     └──────┬────────┘  │
+                  │        │                                            │ Appender    │
+                  │        │                                            ▼            │
+                  │        │            ┌──────────────────────────────────────────┐│
+                  │        │            │  sink（水位线流式转发）                    ││
+                  │        │            │  VM metric relabel + external_labels     ││
+                  │        │            └──────────────────┬───────────────────────┘│
+                  │        │                               │ Sender.Add(Series)    │
+                  │        │                               ▼                        │
+                  │        │            ┌──────────────────────────────────────────┐│
+                  │        └───────────►│  sender：N shard × RW2 客户端              ││
+                  │                     │  批量/超时/jitter/重试矩阵（有损）          ││
+                  │                     └──────────────────┬───────────────────────┘│
+                  │                                        │ POST /api/v1/write      │
+                  └────────────────────────────────────────┼─────────────────────────┘
+                                                           ▼
+                                               远端 Prometheus（RW2 接收端）
+```
+
+### 流式管道（抓取循环内部）
+
+```
+socket ──► gzip.Reader ──► bufio 窗口(256KB) ──► 内建流式行解析 ──► Appender.OnSample
+ (网络)     (流式解压,32KB滑窗)   (环形复用,行边界)      (逐条 yield,串行保序)      │
+                                                                        │ 达到水位线即转发
+                                                            ┌───────────▼──────────┐
+                                                            │ sink 微批缓冲          │
+                                                            │ Commit 冲剩余          │
+                                                            │ Rollback 丢尾巴+计数    │
+                                                            └───────────┬──────────┘
+                                                                        ▼
+                                                            shard 有界队列 → 阈值 flush → HTTP
+```
+
+关键性质：
+
+- **内存恒定**：每个抓取循环的常驻内存等于解析窗口、gzip 32KB 滑窗与在途微批之和，与响应体总量无关。
+- **时间重叠**：下载、解压、解析、转发重叠执行，单次抓取总耗时约等于 max(下载, 解析)，而非各段之和。
+- **失败原子性弱化**：Prometheus 原生循环保证整次抓取的原子性（任何 append 错误回滚整次抓取）；流式处理下已转发的部分无法撤回，仅未转发部分被丢弃。偏差方向为失败后多发送，详见 §8。
+- **协议选择依据 Content-Type**：流式处理无法对完整响应体重放，按 `Content-Type` 选择 text/OpenMetrics 文法（含 `openmetrics` 即 OM，否则 text，两者为子集关系），不实现 Prometheus 的多 parser 顺序回退，见 §8。
+
+---
+
+## 4. 模块设计
+
+依赖方向严格单向：`main → discovery → scrape → sink → sender`，sender 仅依赖 `writev2` 编码类型。`parser` 与 `relabel` 为被依赖的叶子工具包。每个外部依赖收敛到最少引入点（promrelabel 出现于 config 与 relabel 两个包——前者编译规则，后者执行转换，共享同一类型；discovery.Manager 与 Populate* 函数仅在 discovery 包；writev2 仅在 sender 包；common/config 仅在 scrape 包），互不渗透。
+
+### 4.1 internal/config —— YAML 节点手术
+
+- 顶层结构为 `global + scrape_configs + remote_write`（自有 schema；`remote_write` 为单对象）。`scrape_configs` 的每个元素经节点手术解码。
+- `load.go`（`decodeScrapeConfig`）：从 YAML 映射中摘出 `relabel_configs` / `metric_relabel_configs` 两个子节点；剩余字段解码进**内嵌的 `config.ScrapeConfig`**，由此获得原生严格解析、默认值填充与全部字段校验；两套 yaml 库（go.yaml.in/yaml/v2 与 gopkg.in/yaml.v2）的中间表示差异由 `normalizeYAML` 递归归一化桥接。摘出的节点解码进 `[]*promrelabel.RelabelConfig`（获得 `if`/多行 regex/扩展 action），并当场编译为 `*ParsedConfigs`。
+- 构造传给 discovery/scrape 侧的配置时，将内嵌 ScrapeConfig 的两个 relabel 字段置 nil，避免 prom 路径重复执行 relabel。job 唯一性、interval/timeout 默认值链（global→job，timeout 封顶 interval）在 finalize 阶段校验。
+- `remotewrite.go`：RW2 端点、超时、批量、shard、队列、重试、external_labels、自定义头（不得覆盖四个保留头，解析期拒绝）。
+- **远端认证**（四选一，互斥）：`bearer_token` / `bearer_token_file` / `basic_auth` / `authorization`。互斥与结构校验复用 prom `common/config.HTTPClientConfig.Validate()`；凭据文件读取时去除尾部空白。配置了 auth 字段时，`headers` 中出现 `Authorization` 视为冲突，解析期拒绝。**不实现 mTLS**：https 端点按系统 CA 校验。
+- `config.go`：顶层结构体与 Global 配置。
+
+### 4.2 internal/discovery —— prom SD 全集 + VM target relabel
+
+- `manager.go`：prom `discovery.Manager` 的薄封装（`ApplyConfig(map[job]Configs)`、`Run()`、`SyncCh()`、`StartCustomProvider`）。Manager 为**进程级单例**：prom 的 SD 指标随首次注册常驻，`UnregisterMetrics` 不注销 SD 与 refresh 指标，重建 Manager 必然触发重复注册失败；因此 reload 时仅调用 `ApplyConfig` 热更新，不重建实例。
+- `target.go`：消费 `SyncCh()`，每个 target 经过三步标签管线：
+  1. `scrape.PopulateDiscoveredLabels`（prom 原生函数级复用）：合并 target/group 标签，仅在缺失时注入 job、`__scrape_interval__`、`__scrape_timeout__`、`__metrics_path__`、`__scheme__`、`__param_*` 等缺省标签；
+  2. 转换为 `vmprompb.Label` 后执行 `ParsedConfigs.Apply`（VM target relabel）：返回空则该 target 被丢弃；缺少 `__address__` 同样丢弃；
+  3. `scrape.PopulateLabels`（原生）：在 relabel 为空的前提下完成校验（address 存在、interval/timeout 合法、timeout≤interval、标签值合法）、删除全部 `__meta_*` 标签、instance 缺省取 `__address__`。
+- 产物为 `[]*Target`（自有轻量结构：最终标签集 `Labels`、剥除 `__` 前缀的 `SampleLabels`、URL、interval/timeout、job 名），送入 scrape pool。无需 prom scrape.Manager 的 channel 协议与 group 改写间接层。
+
+### 4.3 internal/scrape —— 内建抓取引擎
+
+- `pool.go`：按 job 管理目标集合的增删。**offset 调度**（控制点③，移植 prom 公式）：`offset = interval × (fnv64a(seed ‖ labels) % 10000) / 10000`，seed = fnv64a(hostname)——目标在 interval 内均匀分布、跨周期相位稳定；目标增删时最小化重调度。
+- `loop.go`：单目标循环。每轮：等待 offset 锚定的 tick → fetch → 流式解析 → `Appender.OnSample`（逐条）→ 结束时 `Commit`，出错 `Rollback`。`scrape_timeout` 通过 context 掐断整个 fetch 与解析过程（超时即断流，已转发部分保留，偏差见 §8）。调度为固定相位（next = start + n×interval），落后时立即追赶，相位不漂移。
+- `fetch.go`：HTTP 客户端复用 prom `common/config.HTTPClientConfig`（TLS、basic/bearer/proxy 全套）。
+  - `Accept`：text 与 OpenMetrics 的 offer（带 q 权重，菜单来自 `scrape_protocols` 交集）；
+  - `Accept-Encoding`：`enable_compression`（默认 true）时为 `gzip`；手动设置该头后 Go transport 不再透明解压，由本层按 `Content-Encoding` 显式解压；目标不支持压缩时发送 `identity`；
+  - `X-Prometheus-Scrape-Timeout-Seconds` 头；
+  - **流式解压链**：`resp.Body → gzip.Reader → bufio.Reader(256KB 窗口)`；`body_size_limit` 实现为解压后字节计数器，超限立即断流、本次抓取失败（早于 prom 的事后判断，外部行为等价：up=0 + 计数）；默认 0 为不限制。
+- `health.go`：产出 `up`、`scrape_duration_seconds`、`scrape_samples_scraped`、`scrape_samples_post_metric_relabeling`、`scrape_series_added`（这些指标经 sink.Emit→sender 通道上报远端）；抓取错误按原因分类（fetch/parse/limits/body_size_limit）计入 `promwriter_scrape_errors_total`。
+- `pool.go` 的 `Stop` 与目标删除：先取消 job 级 context **中止在途抓取**（在途样本走 Rollback，偏差 #1 的触发面含 reload 与停机），再停止各 loop。loop 退出时对上轮 series 追发 `StaleNaN`（`math.Float64frombits(0x7ff0000000000002)`，常量位于 sink 包），对齐 prom staleness 语义；停机标记经 15 秒限时且不受 pool 取消影响的 context 发送，防止远端不可达时阻塞停机流程。RW2 侧原样透传，由远端执行 5 分钟删除标记。
+
+### 4.4 internal/parser —— 内建流式行解析器
+
+- **从零实现的原因**：原计划封装 VM `lib/protoparser/prometheus/stream`（vmagent stream_parse 所用），源码核查发现其回调经 `ScheduleUnmarshalWork` 派发至 `AvailableCPUs()` 个 worker——回调并发、块间乱序，无法满足 RW2 "同一 series 的 samples 必须有序"（亦破坏水位线微批的系列归并）。改由本项目实现串行行解析器以保证顺序；同时移除了 VM protoparser 的依赖树（filestream/cgroup/writeconcurrencylimiter 等），VM 依赖收窄至 promrelabel 单包。
+- `stream.go`：手写流式行解析器（`StreamParser`）：
+  - 行读取：`bufio.Reader`（256KB 窗口）+ `ReadSlice('\n')`；`ErrBufferFull` 触发动态扩（超长行累积至 `longBuf`，单行上限 16MiB）；
+  - 文法：Prometheus 文本 0.0.4 与 OpenMetrics 的同文法子集，串行逐条回调、天然保序；支持 OM 三种名形式（裸名、裸引号名 `` `name` ``、花括号首元素引号名 `{"quoted.name",label="v"}`）、引号 label 名、尾逗号容忍；
+  - 值与时间戳：`ParseFloat` 严格模式（拒绝含 `p`/`P`/`_` 的 token）；NaN 规范化为 `value.NormalNaN`；text 格式时间戳为整数毫秒，OM 格式为浮点秒×1000；无时间戳时默认取本次抓取发起时刻（honor_timestamps 语义由 sink 决定，parser 传递 `hasTS`）；
+  - exemplar：OM `# {labels} value [ts]` 行（无 ts 时继承样本有效时间戳）；text 格式拒绝（对齐 prom：exemplar 为 OM 特性）；
+  - 元数据：HELP/TYPE/UNIT 注释解析即回调（体内序，每 family 至多 3 次，sink 端合并）；`# EOF` 停止（其后内容忽略）；转义处理（label 值 `\"` `\\` `\n`；HELP `\\` `\n`）；
+  - 解析错误（带行号）导致整次抓取失败（对齐 prom 严格语义，走 Rollback）。
+- `types.go`：内部中立类型 `Sample{Value, Timestamp}`、`HistogramValue{H/FH, Timestamp}`（预留）、`Exemplar{Labels, Value, Timestamp}`、`Metadata{Type, Help, Unit}`、`Series{...}`。parser 之上的模块（sink/sender）仅依赖这些类型，不依赖 VM 或 prom 的具体类型。
+- 当前支持面：文本与 OpenMetrics（含 exemplar 与元数据，内建 parser 全覆盖）；protobuf exposition 见 §8 偏差 #4。
+
+### 4.5 internal/relabel —— 标签转换桥与缓存
+
+- `convert.go`：`labels.Labels` 与 `vmprompb.Label` 的薄转换（两者均为简单 name/value 结构，代价极低）。
+- `cache.go`：series → metric-relabel 结果的 LRU 缓存。同一 series 的重复 relabel 为热点路径，而 relabel 结果不变是绝大多数场景；缓存 key 混入 target 指纹。
+
+### 4.6 internal/sink —— 水位线流式转发
+
+- `appender.go`：每轮抓取构造一个 `Appender`（轻量专用接口，不实现 prom `storage.AppendableV2`——该接口为 scrape.Manager 的集成接缝，本项目不依赖）：
+  ```go
+  OnSample(lset, value, ts, hasTS, exemplar) error   // parser 回调面：流式逐条
+  OnMetadata(name, md)                               // HELP/TYPE/UNIT 合并
+  Commit()                                           // 抓取成功：冲掉残余 + staleness diff + tracker 更新
+  Rollback()                                         // 抓取失败：丢弃未 flush 尾巴 + 计数
+  ```
+  处理链：`OnSample` → labelPipeline（target 标签 honor 合并 + VM metric relabel（LRU 缓存；relabel 后为空即 drop，计数）+ external_labels 缺省注入（不覆盖已有））→ label limits（`sample_limit`/`label_limit`/名称长度/值长度；顺序对齐原生——metric relabel 之后计数；超限整次抓取失败）→ 微批缓冲（哈希分桶，碰撞安全）→ 达水位线（1000 条）即 `sender.Add(ctx, Series)` 转发。转发可阻塞：**队列满且远端健康时等待（背压）**，等待受抓取 context 约束——背压传导至下载与解析（socket 读取停滞），远端恢复后自动疏通，超时则该轮失败（与 prom 语义一致）。
+- 水位线转发使转发延迟与抓取总时长解耦，不等待整次抓取结束。`Rollback` 仅丢弃尚未转发的尾部，已转发部分存活（偏差见 §8）。Commit 时的 staleness diff：上轮存在、本轮缺失的 series（仅非显式时间戳，或启用 `track_timestamps_staleness`）追发 StaleNaN（使用抓取 context；目标移除与 reload 的停机标记使用 15 秒限时 context，见 §4.3）。
+- `tracker.go`：per-target series 追踪（staleness diff 的上轮集合），上限 100000 条/目标，超限时退化为随机子集（见 §6）。
+- `staleness.go`：`StaleNaN` 常量（IEEE754 特定位型，与 prom 相同）。
+- 健康报告（`Emit`）使用 pool 级 context：抓取超时（抓取 context 已终止）后 up=0 仍可送达。
+
+### 4.7 internal/sender —— RW2 发送端（内建，无降级）
+
+- `shards.go`：N 个 shard，每个为有界队列 + 单 worker 串行发送。分片函数为 `fnv64(最终 labels) % N`——同一 series 恒定映射到同一 shard，series 内样本顺序由此保证（规范要求），不同 series 并行。队列元素为 series（一组标签加该轮抓取中它的样本），预算按**样本数**计（`queue.max_pending_samples`，默认每 shard 50000；chan 槽位数等于预算，多样本 series 由原子计数约束内存上界）。
+- **队列语义（突发与故障二分）**：
+  - **正常突发（远端健康、队列满）→ 背压，不丢数据**：`Add` 阻塞等待 worker 腾出位置（每 20ms 重新检查熔断状态），等待可被生产者 context（抓取超时）与停机打断，放弃时计入 `queue_full`。背压沿数据路反向传导至 socket 读取——抓取变慢（`scrape_duration_seconds` 可观测）、数据零丢失。突发型大目标（如 kube-state-metrics 单轮 20-30MB ≈ 20 万样本）由队列预算整体吸收：4 shard × 50000 = 20 万样本 ≈ 40-50MB 瞬时内存，不触发背压。
+  - **环境故障（熔断打开）→ fail fast**：`Add` 立即丢弃（计入 `breaker_open`），不积压、不阻塞。
+- **熔断器（per shard）**：连续 2 次 flush 未被 2xx 确认即打开——清空队列与在途批（计入 `breaker_open`），停止常规 flush 与入队。此后每 `retry.probe_interval`（默认 2s）探测一次：有积压数据时打批发送；无数据时发送空请求探活（Prometheus 对空写返回 2xx）。空探活为必要设计：fail fast 丢弃使队列持续为空，恢复探测不能依赖新数据流入。探测成功即关闭熔断恢复正常，失败即丢弃。**fail fast 加探测恢复**：中断期间零积压、不对远端形成突发压力；对 out-of-order 拒绝场景可自愈——远端一旦接受探测即恢复，后续数据时间戳必然新于中断前。
+- `batch.go`：每请求独立 `writev2.SymbolsTable`（`SymbolizeLabels` 自动去重、首元素空串、labels 字典序——规范 MUST）；float 与 histogram 拆分为不同 TimeSeries（规范 MUST NOT 混装）；批内按系列归并排序；samples 按时间戳升序（规范 MUST）。flush 触发三条件（任一满足）：样本数（默认 2000）/ 序列化估算字节（默认 4MiB）/ `flush_interval + rand[0, flush_jitter)`。
+- `client.go`：单次 POST = snappy(protobuf) body + 四个保留头：
+  - `Content-Type: application/x-protobuf;proto=io.prometheus.write.v2.Request`
+  - `Content-Encoding: snappy`
+  - `X-Prometheus-Remote-Write-Version: 2.0.0`
+  - `User-Agent: promwriter/<version>`
+
+  用户自定义头在 config 层即被拒绝覆盖保留头；配置 auth 时 Authorization 头由发送端注入。重试矩阵（规范语义）：**4xx（非 429）不重试**，读取响应体分类计数——`out_of_order`（远端已越过该时间戳）/ `duplicate`（重复时间戳）/ `non_retryable`（其余 4xx），并将截断后的响应体记入错误日志；**429 可重试**（尊重 `Retry-After`）；**5xx 与网络错误按指数退避重试**；attempts 耗尽即丢弃并计入 `retries_exhausted`。单请求超时为控制点①。`Send` 返回是否被 2xx 确认，驱动 shard 熔断状态机。
+- `metadata.go`：Metadata（TYPE/HELP/UNIT）按系列哈希缓存（shard 单协程内无锁），仅在变化时随批携带；缓存超 10 万条随机逐出。exemplar 无时间戳时由 parser 以样本有效时间戳补齐（规范要求 exemplar 必须带时间戳）。
+
+### 4.8 internal/observation —— 自观测与进程接口
+
+- 自有指标统一前缀 `promwriter_`：`promwriter_sent_samples_total` / `promwriter_sent_bytes_total` / `promwriter_sent_requests_total`；`promwriter_dropped_samples_total{reason=queue_full|breaker_open|non_retryable|out_of_order|duplicate|retries_exhausted|scrape_rollback}`；`promwriter_shard_queue_length{shard}`（待发样本水位）；`promwriter_shard_breaker_open{shard}`（熔断状态，1 = 打开）；`promwriter_flush_duration_seconds`；`promwriter_scrape_duration_seconds{job}`；`promwriter_scrape_errors_total{job,reason}`。scrape 侧 up/scrape_* 指标由 health.go 产生并经数据面透传。指标暴露于 `-http.listen`（默认 :9199）的 `/metrics`。
+- 自身指标接入远端的方式为**自监控 job**（示例配置默认启用：job_name promwriter 抓取自身 :9199/metrics），而非直接注入发送流。自身指标与业务指标经由同一条管道，用户可用普通 scrape 配置（labels、relabel、interval）对其加工。
+- CLI 旗标：`-config.file` / `-http.listen` / `-log.level` / `-version`（打印版本后退出）。**main.go 使用私有 `flag.FlagSet` 解析命令行**——VM promrelabel 的传递依赖（lib/logger、lib/bytesutil→lib/filestream、lib/fs、lib/buildinfo）在包 init 时向 Go 默认全局旗标注册表注册 `-version`、`-logger*`、`-fs.*` 等旗标。这些代码被链接但不执行（数据路径无文件 IO），私有 FlagSet 保证其不出现在 `-h` 输出中、不可被解析。
+- **热加载（SIGHUP 或 POST /-/reload）**：语义为保旧更新，与 Prometheus reload 语义对齐——①新配置解析失败（校验不通过、保留头冲突、auth 互斥冲突等）时，旧管线原样继续运行，仅记录错误；②discovery `ApplyConfig` 失败同样保留旧管线；③停旧管线（目标按消失处理，发 staleness 标记，flush 窗口 15s）后构建新管线，构建失败时自动回退（重新 ApplyConfig 旧配置并重建旧管线），回退也失败才判定为致命错误、进程退出。停机接收 SIGTERM/SIGINT：停止抓取（中止在途，Rollback）、在 `flush_on_shutdown`（默认 15s）窗口内尽力 flush、退出；未 flush 部分丢弃，不发 staleness。
+- HTTP 端点：`/metrics`、`/-/healthy`、`/-/ready`、`POST /-/reload`（非 POST 返回 405）、`/debug/pprof/*`。
+
+---
+
+## 5. 运行控制参数
+
+| # | 控制点 | 配置项 | 默认值 | 机制 |
+|---|---|---|---|---|
+| ① | 推送超时 | `remote_write.timeout` | 30s | 单个 HTTP POST 的 context 超时；超时按网络错误进入重试矩阵 |
+| ② | 批量大小 | `remote_write.batch.samples` / `batch.bytes` / `batch.flush_interval` / `batch.flush_jitter` | 2000 样本 / 4MiB / 5s / 1s | 三条件任一满足即 flush，见 §4.7 |
+| ③ | 拉取打散 | 零配置（由 `scrape_interval` 隐含） | 自动 | 内建 offset：`fnv64a(hostname ‖ labels)` 决定目标在 interval 内的相位，大目标天然错峰；跨周期稳定 |
+| ④ | 推送并发 | `remote_write.shards` + `batch.flush_jitter` | 4 | shard 数为并发 HTTP 请求数上限；flush_jitter 防止多 shard 同拍共振 |
+
+相关但不属于控制点的发送侧参数：`queue.max_pending_samples`（每 shard 样本预算，见 §4.7 队列语义）、`retry.attempts` / `min_backoff` / `max_backoff` / `probe_interval`、`flush_on_shutdown`。
+
+---
+
+## 6. 内存模型（可计算上界）
+
+单进程常驻内存为各分项之和，全部有界、与目标响应体总量无关：
+
+| 分项 | 规模 | 说明 |
+|---|---|---|
+| 解析窗口 | N_target × 256KB | 每 loop 一个 `bufio.Reader`；超长行动态扩（单行上限 16MiB） |
+| gzip 解压窗口 | N_target × 32KB | gzip 格式固有滑窗 |
+| sink 微批 | N_target × 水位线(1000) × ~150B | OnSample 到转发之间的在途样本 |
+| shard 队列 | N_shard × max_pending_samples（默认 50000/片，~200B/样本 ≈ 40MB 总） | 有界，预算按样本计；满时远端健康→背压等待、熔断打开→清空（有损设计） |
+| 在途 HTTP 批 | N_shard × 1 × ≤4MiB | snappy 编码与发送中的请求 |
+| staleness tracker | N_target × min(系列数, 100000) × ~200B | per-target 上轮 series 集合；超上限随机子集退化（偏差可接受） |
+| series/relabel/metadata 缓存 | 有界 LRU（10000/10000/100000） | 三个缓存各自独立上限 |
+
+对比 Prometheus 原生实现：单目标 buffer 稳态占用等于历史最大响应体（无上界）；promwriter 为常数。这是流式架构的核心约束与验证指标（见 §14 内存基准）。
+
+---
+
+## 7. 数据可靠性语义（有损设计）
+
+- 无 WAL、无磁盘、无断点续传：进程重启期间的数据不可恢复。
+- 丢弃点全景（全部计入 `promwriter_dropped_samples_total`）：`queue_full`（背压等待至生产者放弃——抓取超时或停机中断等待）、`breaker_open`（熔断打开时清空的积压 + fail fast 丢弃 + 探测失败丢弃）、`out_of_order` / `duplicate`（4xx 按响应体分类）、`non_retryable`（其余 4xx）、`retries_exhausted`（重试耗尽）、`scrape_rollback`（抓取失败丢弃未转发尾部）。body_size_limit 超限属抓取错误（up=0 + scrape_errors_total）；relabel drop 属正常功能（PostRelabel 统计可见）；二者不计入 dropped。
+- **设计取向**：正常情况（远端健康）下背压、零丢失——突发由预算吸收，慢远端使抓取放慢而非丢数据；环境故障（熔断确认）下 fail fast 快速丢弃，恢复后从最新数据继续——不重放注定被远端按 out of order 拒绝的历史数据。
+- staleness 标记（StaleNaN）不丢弃：原样透传，保证目标消失时远端能正确收敛序列。
+- 停机：接收 SIGTERM/SIGINT → 停止抓取（中止在途，Rollback）→ 在 `flush_on_shutdown`（默认 15s）窗口内尽力 flush → 退出；未 flush 部分丢弃。reload（SIGHUP / POST /-/reload）同窗口停旧建新，停旧时发送 staleness 标记。
+
+---
+
+## 8. 与 Prometheus 语义的对齐与偏差
+
+本项目实现的 loop 需逐项对齐原生行为（由对齐语料测试锁定）：
+
+**对齐项（设计目标为原生等价）**：target 标签管线三步（§4.2）；`honor_labels` / `honor_timestamps`；`track_timestamps_staleness`；`enable_compression`；`scrape_timeout` < `interval` 语义；limits 触发后整次抓取失败（up=0）；`up`/`scrape_*` 指标集与报告口径；staleness 触发条件（目标消失/标签变化/`track_timestamps_staleness` 下时间戳跳变）；exemplar 与 HELP/TYPE/UNIT 元数据解析。
+
+**偏差表（显式接受并管理）**：
+
+| # | 偏差 | 方向 | 状态 | 说明 |
+|---|---|---|---|---|
+| 1 | 抓取失败原子性 | 多发 | 接受 | 原生：任何 append 错误回滚整次抓取；流式：水位线已转发部分存活，仅丢尾部。触发面含 reload/停机：pool.Stop 先取消 context 中止在途抓取（走 Rollback） |
+| 2 | 协议回退 | 收窄 | 接受 | 原生：Content-Type 非法时按 scrape_protocols 顺序换 parser 重试（需完整 body）；本项目：按 Content-Type 二选一（含 openmetrics→OM，否则 text），单次解析 |
+| 3 | target relabel 删除 job 等缺省标签后被回填 | 被回填 | 接受 | 走 PopulateLabels 路线的固有行为（其内部再次执行 populate）；保留 prom 语义优先，如需消除可自实现尾部校验（约 20 行），暂缓 |
+| 4 | protobuf exposition | 暂缺 | 后续 | `PrometheusProto` 不在当前 Accept 菜单；exporter 仍发送文本格式，不产生兼容性问题（见协商说明），后续增强 |
+| 5 | exemplar / HELP/TYPE/UNIT | — | 已解决 | 内建 parser 全覆盖：OM exemplar 行（含 ts 继承）、HELP/TYPE/UNIT 解析即回调（体内序） |
+| 6 | `_created` → StartTimestamp | 缺省透传 | 接受 | 内建 parser 不做 created 折叠，`_created` 系列按普通序列透传（等价于原生 ParseST=false 行为）；后续可自实现折叠 |
+| 7 | NHCB（classic→native histogram） | 后置 | 后续 | 解析层之上用 prom `model/histogram` 转换，纯计算；text/OM 格式本身不产生 NH，当前版本无损 |
+| 8 | `extra_scrape_metrics`、metric name escaping、`keep_dropped_targets` 等 | 后置 | 后续 | 逐项排期，未纳入当前承诺 |
+| 9 | metadata 附带时机 | 少附 | 接受 | 流式下 family 注释须先于该 family 样本出现才能随批附带（parser 解析即回调）；prom 原生后置聚合无此限制。实践中 HELP/TYPE 惯例位于样本之前，影响面小 |
+
+**协商说明（protobuf exposition 裁剪无兼容性风险的依据）**：scrape 协议为**软协商**——`scrape_protocols` 构成 Accept 菜单（q 权重），exporter 选择其可生成的格式响应；协商不成立时回退至基础文本 0.0.4（全部 exporter 支持且格式长期稳定）。这与 RW2 的 415 硬失败性质不同：Accept 菜单不含 protobuf 时，支持者仍发送文本，不存在不兼容。
+
+**接收端版本要求**：远端 Prometheus ≥ 2.54.0（RW2 接收为实验特性，默认开启）且启用 `--web.enable-remote-write-receiver`；3.0.0 起为稳定特性。低于 2.54 的接收端返回 415，本项目行为为首包失败并输出可读诊断（版本过旧，无降级）。
+
+---
+
+## 9. 配置示例
+
+```yaml
+global:
+  scrape_interval: 30s
+  scrape_timeout: 10s
+  external_labels:
+    monitor: promwriter2-cluster
+
+remote_write:                          # 单对象
+  url: https://prom.example.com/api/v1/write
+  bearer_token_file: /etc/promwriter/token   # 认证四选一（互斥）：
+                                             # bearer_token / bearer_token_file /
+                                             # basic_auth / authorization
+  timeout: 30s                 # ① 推送超时
+  batch:
+    samples: 2000              # ② 批量：样本数
+    bytes: 4MiB                # ② 批量：字节
+    flush_interval: 5s
+    flush_jitter: 1s           # ④ 推送打散
+  shards: 4                    # ④ 推送并发
+  queue:
+    max_pending_samples: 50000  # 每 shard 已入队样本预算；满时健康→背压不丢
+  retry:
+    probe_interval: 2s          # 熔断打开期间的探测周期
+  headers:
+    X-Custom-Header: value     # 不得覆盖 4 个保留头；配置 auth 时不得手写 Authorization
+
+scrape_configs:
+  - job_name: node
+    static_configs:
+      - targets: ["node1:9100", "node2:9100"]
+    relabel_configs:             # VM 扩展语法（if / 多行 regex / 扩展 action）
+      - if: '{env="prod"}'
+        action: keep
+    metric_relabel_configs:            # VM 扩展语法（if / 多行 regex / 扩展 action）
+      - source_labels: [__name__]
+        regex: 'node_load.*|node_cpu.*'
+        action: keep
+      - if: '{__name__="node_load1.*"}'   # VM 扩展：if 过滤器（多条件 or）
+        action: drop
+      - action: lowercase                  # VM 扩展 action
+        source_labels: [node]
+    body_size_limit: 0                # 流式计数器，0=不限
+```
+
+完整带注释的可运行示例见仓库根目录 `promwriter_example.yml`（含自监控 job、Kubernetes SD 注释段、认证与调优参数说明，该文件由测试持续校验以防字段漂移）。
+
+---
+
+## 10. 依赖与复用
+
+| 能力 | 来源 | 引入位置 |
+|---|---|---|
+| SD 全集（static/k8s/consul/...） | prom `discovery` | 仅 internal/discovery |
+| target 标签注入/校验 | prom `scrape.PopulateDiscoveredLabels/PopulateLabels`（函数级） | 仅 internal/discovery |
+| scrape 配置 schema/校验/默认值 | prom `config.ScrapeConfig`（内嵌） | 仅 internal/config |
+| HTTP client（TLS/auth/proxy） | prom `common/config` | internal/scrape（抓取）与 internal/sender（认证头构造复用其类型校验） |
+| 流式 text/OM 解析 | **内建**（VM protoparser 因回调并发乱序弃用） | internal/parser（零外部依赖） |
+| 扩展 relabel 规则定义与执行 | VM `lib/promrelabel` | internal/config（RelabelConfig 类型+编译）+ internal/relabel（转换执行） |
+| RW2 编码类型与 symbol 表 | prom `prompb/io/prometheus/write/v2` | 仅 internal/sender |
+| 直方图类型 | prom `model/histogram` | parser 类型定义（转 writev2 预留） |
+
+关键解耦：不依赖 prom `scrape.Manager` 与 `storage.AppendableV2/AppenderV2`（v1 方案的最大耦合点及 "AppendableV2 API 演进" 风险随之消除）；VM 依赖收窄至 `lib/promrelabel` 单包（其传递依赖含 k8s structured-merge-diff 等，均 Apache-2.0，属正常依赖树）。每个外部依赖收敛到最少引入点，任一上游 breaking change 仅波及一个包。
+
+---
+
+## 11. 目录结构
+
+```
+promwriter/                           # module promwriter（二进制名与 module 名一致）
+├── main.go                           # 入口 + 装配 + 热加载（保旧语义）+ 优雅停机 + 本地 HTTP
+├── Makefile                          # build / release（三平台 + SHA256SUMS + 版本注入）
+├── promwriter_example.yml            # 带注释的完整示例配置（测试持续校验）
+├── README.md / RELEASE_NOTES.md / LICENSE
+├── internal/
+│   ├── config/                       # YAML 节点手术 + 全 schema
+│   │   ├── config.go                 # 顶层结构（global/scrape_configs/remote_write）
+│   │   ├── remotewrite.go            # RW2 端点/认证/批量/shard/队列/重试/保留头
+│   │   └── load.go                   # 节点手术（decodeScrapeConfig + normalizeYAML）+ 校验
+│   ├── discovery/
+│   │   ├── manager.go                # prom discovery.Manager 薄封装（进程级单例）
+│   │   └── target.go                 # Populate* → VM relabel → []*Target（Labels+SampleLabels+URL）
+│   ├── scrape/                       # 内建抓取引擎
+│   │   ├── pool.go                   # 目标增删 + offset 调度（控制点③）+ job ctx
+│   │   ├── loop.go                   # 单目标循环：tick→fetch→parse→append→Commit/Rollback
+│   │   ├── fetch.go                  # HTTP/Accept/流式解压链/body limit 计数
+│   │   └── health.go                 # up / scrape_* 指标 + 错误分类
+│   ├── parser/                       # 内建流式行解析器（零外部依赖）
+│   │   ├── stream.go                 # 文法/转义/exemplar/metadata 回调（串行保序）
+│   │   └── types.go                  # Sample/HistogramValue/Exemplar/Metadata/Series
+│   ├── relabel/
+│   │   ├── convert.go                # labels ⇄ vmprompb.Label
+│   │   └── cache.go                  # series→relabel 结果 LRU（target 指纹混入 key）
+│   ├── sink/
+│   │   ├── appender.go               # 水位线 + honor 合并 + metric relabel + limits + external
+│   │   ├── staleness.go              # StaleNaN 常量
+│   │   └── tracker.go                # per-target series 追踪（staleness diff 上轮集合）
+│   ├── sender/
+│   │   ├── shards.go                 # fnv64 分片 + 有界队列 + 背压/熔断 + jittered flush
+│   │   ├── batch.go                  # SymbolsTable/拆条/排序/三条件/Build(snappy)
+│   │   ├── client.go                 # 保留头/认证/超时/重试矩阵（控制点①④）
+│   │   ├── auth.go                   # remote_write 认证头构造
+│   │   └── metadata.go               # metadata 缓存去重（变化才携带）
+│   └── observation/metrics.go        # promwriter_* 指标注册
+└── docs/design.md
+```
+
+三个接口缝（契约面最小化）：
+
+1. discovery → scrape：`[]*Target`（Labels + SampleLabels + URL + interval/timeout + job 名）
+2. scrape → sink：`Appender{OnSample, OnMetadata, Commit, Rollback}`（parser 回调面 + 事务面，轻量专用接口）
+3. sink → sender：`Sender.Add(ctx, parser.Series) bool`（队列满且远端健康→阻塞背压，context 可中断；熔断打开→立即丢弃；两种丢弃路径均返回 false 并计数）
+
+---
+
+## 12. 风险
+
+| 风险 | 等级 | 状态 | 缓解 |
+|---|---|---|---|
+| VM protoparser 依赖图 | — | 已消除 | 内建行解析器（串行保序满足 RW2 顺序要求）；VM 依赖收窄至 promrelabel 单包 |
+| VM parser 回调面不全 | — | 已消除 | 内建 parser 全覆盖 exemplar/HELP/TYPE/UNIT（测试锁定） |
+| 语义对齐面广（§8 清单） | 中 | 持续 | 对齐语料测试逐项锁定（honor/limits/rollback/staleness/up 已有单测）；偏差表显式管理，不隐式漂移 |
+| 接收端 RW2-only | 低 | 持续 | 415 即时报错并输出诊断（远端版本过低或未启用 receiver），无静默丢数 |
+| VM/Prom 模块版本演进 | 低 | 持续 | 依赖单点隔离（§10），升级波及面为单包 |
+| 超长行/病态输入 | 低 | 持续 | 动态扩有上限（单行 16MiB）；超限按行损坏处理（整次抓取失败，对齐 prom） |
+| staleness tracker 超上限 | 低 | 持续 | 100k/目标随机子集退化（§6）；计数可观测 |
+| 接收端拒绝空写 | 低 | 已知 | 空探活依赖 Prometheus 对空写返回 2xx 的行为；若接收端拒绝空写，熔断恢复需等待新数据流入 |
+
+---
+
+## 13. 实现状态与后续路线
+
+> 当前状态（2026-12）：下列里程碑的实现与测试已全部完成——`go build ./...`、`go vet ./...`、`go test ./... -count=1` 全部通过（config/parser/relabel/scrape/sink/sender 六包测试 + E2E 全链路）。以下保留为设计演进记录与后续增强路线。
+
+| 里程碑 | 状态 | 内容 |
+|---|---|---|
+| M1 端到端流式最小闭环 | 已完成 | 节点手术 config + static SD + 内建 pool/loop/fetch + 内建流式 parser + 水位线 sink + 单 shard sender；httptest 假接收端断言 4 保留头/snappy/批量边界/symbol 表不变式 |
+| M2 抓取面完整 | 已完成 | 全 SD + TLS/auth + reload + staleness + health 指标 + external_labels + honor_* 语义 |
+| M3 relabel 与语义对齐 | 已完成 | VM relabel 双层 + LRU 缓存 + honor/limits/rollback/staleness 语料测试（§8 清单逐项）；偏差表收敛 |
+| M4 发送面硬化 | 已完成 | N shard/jitter/重试矩阵（5xx 退避/429 Retry-After/4xx 丢弃）/背压与熔断/有损边界/E2E。**待补充**：内存恒定性基准、混沌测试 |
+
+## 14. 测试策略
+
+- **流式窗口单测**（已完成）：窗口边界、超长行扩窗（>256KB）、行跨块、gzip 手动解压、body_size_limit 断流时机。
+- **语义对齐语料**（部分覆盖）：honor_labels 合并（含 exported_ 碰撞链）、HonorTimestamps、limits 触发整次失败、staleness diff（显式 ts 例外 + TrackTimestampsStaleness）、Rollback 丢尾计数。**待补充**：与 prom 原生 loop 的 golden 输出对比。
+- **RW2 规范符合性**（已完成）：symbol 表不变式（去重/首空串/refs 指向）、float 与 histogram 不混装、samples/exemplars 升序、exemplar 带 ts、保留头精确值、429 Retry-After、4xx 不重试、重试耗尽。
+- **有损边界**（已完成）：背压等待可被 ctx 中断（queue_full）、熔断打开清空 + fail fast + 空探活恢复、重试耗尽、Rollback 尾部、`dropped_samples_total` 各 reason 计数（含 4xx 细分 out_of_order/duplicate）。
+- **E2E 全链路**（已完成）：httptest exporter → Pool/Loop/Fetcher/parser/sink/sender → httptest RW2 接收端；断言样本值/标签合并/up=1/metadata/第二轮到达/目标删除 StaleNaN/Stop 后停止增长。
+- **热加载 E2E**（已完成）：坏配置不中断现有抓取、好配置切换生效（main_test.go）。
+- **内存恒定基准**（待补充）：以 GB 级响应体持续输入，断言 RSS 曲线平直（流式架构的验收项）。
+- **混沌测试**（待补充）：接收端 5xx/429/慢速/不可达、网络半开、超大 label、乱序 SD 更新。

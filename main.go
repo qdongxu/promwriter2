@@ -1,0 +1,370 @@
+// promwriter：从上游 Prometheus exporter 流式抓取指标，
+// 经 VM 扩展 relabel 转换后用 Remote Write 2.0 推送到远端。
+// 设计文档：docs/design.md
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"net/http/pprof"
+	"os"
+	"os/signal"
+	"runtime"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/collectors"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+
+	"promwriter/internal/config"
+	"promwriter/internal/discovery"
+	"promwriter/internal/observation"
+	"promwriter/internal/scrape"
+	"promwriter/internal/sender"
+	"promwriter/internal/sink"
+)
+
+// 由 Makefile 通过 -ldflags -X 注入
+var (
+	version = "dev"
+	commit  = "unknown"
+)
+
+const gracefulFlushDefault = 15 * time.Second
+
+func main() {
+	// 使用私有 FlagSet，而非默认 flag.CommandLine：VM 的 promrelabel 传递依赖
+	// （lib/logger、lib/bytesutil→lib/filestream、lib/fs、lib/buildinfo 等）会在包
+	// init 时向默认注册表注册它们自己的旗标（-version、-logger*、-fs.*…）。
+	// 私有 FlagSet 保证这些旗标不出现在 -h 输出中、也不会被解析。
+	fs := flag.NewFlagSet("promwriter", flag.ExitOnError)
+	configFile := fs.String("config.file", "promwriter.yml", "配置文件路径")
+	httpListen := fs.String("http.listen", ":9199", "自观测 HTTP 监听地址（/metrics、/-/healthy、/-/ready）")
+	logLevel := fs.String("log.level", "info", "日志级别：debug|info|warn|error")
+	showVersion := fs.Bool("version", false, "Show promwriter version")
+	fs.Parse(os.Args[1:])
+
+	if *showVersion {
+		fmt.Printf("promwriter %s (commit %s, %s)\n", version, commit, runtime.Version())
+		return
+	}
+
+	logger := newLogger(*logLevel)
+	slog.SetDefault(logger)
+
+	scrape.SetVersion(version)
+
+	if err := run(*configFile, *httpListen, logger); err != nil {
+		logger.Error("fatal", "err", err)
+		os.Exit(1)
+	}
+}
+
+func newLogger(level string) *slog.Logger {
+	var l slog.Level
+	switch level {
+	case "debug":
+		l = slog.LevelDebug
+	case "warn":
+		l = slog.LevelWarn
+	case "error":
+		l = slog.LevelError
+	default:
+		l = slog.LevelInfo
+	}
+	h := slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: l})
+	return slog.New(h)
+}
+
+// errReloadFatal 标记“旧管线已无法恢复”的 reload 失败：进程只能退出。
+var errReloadFatal = errors.New("fatal reload error")
+
+// pipeline 持有一版管线（sender/sink/pools + discovery 消费者）。
+// discovery.Manager 是进程级单例，不随管线重建（与 Prometheus reload 语义一致，
+// 也避免 SD 指标二次注册）；每版管线有自己的 ctx：取消即停消费者并中止在途抓取。
+type pipeline struct {
+	cfg    *config.Config
+	sender *sender.Sender
+	sink   *sink.Sink
+	disc   *discovery.Manager // 引用，用于 fallback 时回滚 ApplyConfig
+	pools  map[string]*scrape.Pool
+	mu     sync.Mutex
+	cancel context.CancelFunc
+}
+
+func (r *pipeline) stop(flushCtx context.Context, logger *slog.Logger, emitStaleness bool) {
+	r.mu.Lock()
+	pools := r.pools
+	r.pools = map[string]*scrape.Pool{}
+	r.mu.Unlock()
+
+	// 取消管线 ctx：停 discovery 消费者、中止在途抓取（失败侧 Rollback）。
+	r.cancel()
+
+	// 停抓取循环（staleness 标记经 sender 队列送出），再关 sender
+	// （flush 窗口内冲刷）。
+	for _, p := range pools {
+		p.Stop(emitStaleness)
+	}
+	r.sender.Close(flushCtx)
+}
+
+func run(configFile, httpListen string, logger *slog.Logger) error {
+	logger.Info("promwriter starting",
+		"version", version, "commit", commit,
+		"go", runtime.Version())
+
+	// ---- 自观测 ----
+	reg := prometheus.NewRegistry()
+	reg.MustRegister(
+		collectors.NewGoCollector(),
+		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
+	)
+	metrics := observation.New(reg)
+
+	// ---- 信号 ----
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sighup := make(chan os.Signal, 1)
+	signal.Notify(sighup, syscall.SIGHUP)
+	sigterm := make(chan os.Signal, 1)
+	signal.Notify(sigterm, syscall.SIGINT, syscall.SIGTERM)
+
+	// ---- HTTP（/metrics、/-/healthy、/-/ready、/-/reload）----
+	ready := make(chan struct{})
+	reloadCh := make(chan chan error)
+	httpSrv := startHTTP(httpListen, reg, ready, reloadCh, logger)
+
+	// ---- 装配第一版管线 ----
+	cfg, err := config.Load(configFile)
+	if err != nil {
+		return fmt.Errorf("initial load: %w", err)
+	}
+	dm, err := discovery.NewManager(ctx, logger, reg)
+	if err != nil {
+		return fmt.Errorf("discovery manager: %w", err)
+	}
+	if err := dm.ApplyConfig(cfg); err != nil {
+		return fmt.Errorf("discovery config: %w", err)
+	}
+	go func() {
+		if err := dm.Run(); err != nil {
+			logger.Error("discovery manager stopped", "err", err)
+		}
+	}()
+	rt, err := buildPipeline(cfg, dm, ctx, metrics, logger)
+	if err != nil {
+		return fmt.Errorf("initial pipeline: %w", err)
+	}
+	close(ready)
+	logger.Info("pipeline started",
+		"scrape_jobs", len(rt.cfg.ScrapeConfigs),
+		"remote_write", rt.cfg.RemoteWrite.URL,
+		"shards", rt.cfg.RemoteWrite.Shards)
+
+	// ---- 事件循环 ----
+	for {
+		select {
+		case <-sighup:
+			if err := reload(&rt, dm, configFile, ctx, metrics, logger); err != nil {
+				if errors.Is(err, errReloadFatal) {
+					httpSrv.Shutdown(context.Background())
+					return err
+				}
+				logger.Error("reload failed; previous pipeline keeps running", "err", err)
+			}
+
+		case ec := <-reloadCh: // POST /-/reload
+			err := reload(&rt, dm, configFile, ctx, metrics, logger)
+			select {
+			case ec <- err:
+			default:
+			}
+			if errors.Is(err, errReloadFatal) {
+				httpSrv.Shutdown(context.Background())
+				return err
+			}
+
+		case <-sigterm:
+			logger.Info("shutting down")
+			rt.mu.Lock()
+			flushWindow := time.Duration(rt.cfg.RemoteWrite.FlushOnShutdown)
+			rt.mu.Unlock()
+			if flushWindow <= 0 {
+				flushWindow = gracefulFlushDefault
+			}
+			flushCtx, flushCancel := context.WithTimeout(context.Background(), flushWindow)
+			rt.stop(flushCtx, logger, false) // 停机：不发 staleness
+			flushCancel()
+
+			shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer shutdownCancel()
+			httpSrv.Shutdown(shutdownCtx)
+			logger.Info("promwriter stopped")
+			return nil
+
+		case <-ctx.Done():
+			return nil
+		}
+	}
+}
+
+// reload 实现热加载，语义与 Prometheus 对齐：
+//  1. 先完整校验新配置——失败则旧管线原样继续运行；
+//  2. 通过后停旧管线（发 staleness、flush 窗口冲刷）；
+//  3. 构建新管线——若构建失败，尝试按旧配置重建；旧配置也起不来才视为致命
+//     （返回 errReloadFatal，进程退出）。
+func reload(rt **pipeline, dm *discovery.Manager, configFile string, parent context.Context, metrics *observation.Metrics, logger *slog.Logger) error {
+	newCfg, err := config.Load(configFile)
+	if err != nil {
+		return fmt.Errorf("config invalid, keeping current pipeline: %w", err)
+	}
+	if err := dm.ApplyConfig(newCfg); err != nil {
+		return fmt.Errorf("discovery config rejected, keeping current pipeline: %w", err)
+	}
+
+	old := *rt
+	flushCtx, flushCancel := context.WithTimeout(context.Background(), gracefulFlushDefault)
+	defer flushCancel()
+	old.stop(flushCtx, logger, true) // reload：目标全部按消失处理，发 staleness
+
+	newRt, err := buildPipeline(newCfg, dm, parent, metrics, logger)
+	if err != nil {
+		logger.Error("building new pipeline failed; rolling back to previous config", "err", err)
+		if derr := dm.ApplyConfig(old.cfg); derr != nil {
+			return fmt.Errorf("%w: new pipeline: %v; discovery rollback: %w", errReloadFatal, err, derr)
+		}
+		fbRt, fbErr := buildPipeline(old.cfg, dm, parent, metrics, logger)
+		if fbErr != nil {
+			return fmt.Errorf("%w: new pipeline: %v; fallback pipeline: %w", errReloadFatal, err, fbErr)
+		}
+		*rt = fbRt
+		return fmt.Errorf("new pipeline failed (%v); running previous config", err)
+	}
+	*rt = newRt
+	logger.Info("reload complete", "scrape_jobs", len(newCfg.ScrapeConfigs))
+	return nil
+}
+
+// buildPipeline 装配一版管线：sender → sink → pools + discovery 消费者。
+// 调用方负责先 dm.ApplyConfig(cfg)。每版管线有独立 ctx（parent 的子 ctx）。
+func buildPipeline(cfg *config.Config, dm *discovery.Manager, parent context.Context, metrics *observation.Metrics, logger *slog.Logger) (*pipeline, error) {
+	ctx, cancel := context.WithCancel(parent)
+
+	sd, err := sender.New(cfg.RemoteWrite, metrics, logger)
+	if err != nil {
+		cancel()
+		return nil, fmt.Errorf("sender: %w", err)
+	}
+	sk := sink.NewSink(sd, cfg.Global.ExternalLabels, metrics, logger)
+
+	rt := &pipeline{cfg: cfg, sender: sd, sink: sk, disc: dm, pools: map[string]*scrape.Pool{}, cancel: cancel}
+
+	// discovery → targets → pools（管线 ctx 取消后消费者退出；SyncCh 本身
+	// 属于进程级 discovery manager，保持打开）。
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case tsets, ok := <-dm.SyncCh():
+				if !ok {
+					return
+				}
+				rt.mu.Lock()
+				for jobName, groups := range tsets {
+					sc, ok := rt.scrapeConfig(jobName)
+					if !ok {
+						logger.Warn("target groups for unknown job", "job", jobName)
+						continue
+					}
+					pool, ok := rt.pools[jobName]
+					if !ok {
+						var err error
+						pool, err = scrape.NewPool(ctx, sc, sk, metrics, logger.With("job", jobName))
+						if err != nil {
+							logger.Error("creating scrape pool", "job", jobName, "err", err)
+							continue
+						}
+						rt.pools[jobName] = pool
+					}
+					targets := discovery.BuildTargets(sc, groups, logger)
+					pool.Sync(targets)
+				}
+				rt.mu.Unlock()
+			}
+		}
+	}()
+
+	return rt, nil
+}
+
+func (r *pipeline) scrapeConfig(jobName string) (*config.ScrapeConfig, bool) {
+	for _, sc := range r.cfg.ScrapeConfigs {
+		if sc.JobName == jobName {
+			return sc, true
+		}
+	}
+	return nil, false
+}
+
+func startHTTP(listen string, reg *prometheus.Registry, ready <-chan struct{}, reloadCh chan chan error, logger *slog.Logger) *http.Server {
+	mux := http.NewServeMux()
+	mux.Handle("/metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{}))
+	mux.HandleFunc("/-/healthy", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		fmt.Fprintln(w, "promwriter is healthy")
+	})
+	mux.HandleFunc("/-/ready", func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-ready:
+			w.WriteHeader(http.StatusOK)
+			fmt.Fprintln(w, "promwriter is ready")
+		default:
+			w.WriteHeader(http.StatusServiceUnavailable)
+			fmt.Fprintln(w, "promwriter is starting")
+		}
+	})
+	mux.HandleFunc("/-/reload", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", http.MethodPost)
+			http.Error(w, "POST only", http.StatusMethodNotAllowed)
+			return
+		}
+		ec := make(chan error, 1)
+		select {
+		case reloadCh <- ec:
+		case <-time.After(10 * time.Second):
+			http.Error(w, "reload: agent busy", http.StatusServiceUnavailable)
+			return
+		}
+		if err := <-ec; err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		fmt.Fprintln(w, "reload ok")
+	})
+
+	// pprof（生产可按需摘除）
+	mux.HandleFunc("/debug/pprof/", pprof.Index)
+	mux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
+	mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
+	mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
+	mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
+
+	srv := &http.Server{Addr: listen, Handler: mux}
+	go func() {
+		logger.Info("http server listening", "addr", listen)
+		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			logger.Error("http server", "err", err)
+		}
+	}()
+	return srv
+}
