@@ -117,7 +117,7 @@ internal/
 
 1. 在 main 分支完成开发并推送；
 2. 打 tag 并推送：`git tag v0.1.0 && git push origin v0.1.0`；
-3. 执行 `make release`：前置检查（main 分支、工作区干净、本地与远端一致、HEAD 存在 tag）→ 三平台交叉编译 → 打包为 `dist/promwriter-<os>-<arch>-<tag>.tar.gz`（内含二进制与示例配置）并生成 SHA256SUMS。
+3. 执行 `make release`：前置检查（main 分支、工作区干净、本地与远端一致、HEAD 存在 tag、tag 已推送至 origin）→ 三平台交叉编译 → 打包为 `dist/promwriter-<os>-<arch>-<tag>.tar.gz`（内含二进制与示例配置）并生成 SHA256SUMS。
 
 ## 主要第三方开源依赖
 

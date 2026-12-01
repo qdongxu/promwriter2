@@ -36,7 +36,7 @@
 - 构建：`make build`（本机平台产物，输出至 `bin/`）。
 - 测试：`make test`（等价 `go test ./... -count=1`）。
 - 静态检查：`make vet`。
-- 发布：`make release`。前置条件四项，缺一拦截：main 分支、工作区干净、HEAD 与 origin/main 一致、HEAD 带精确 tag（tag 即版本号）。
+- 发布：`make release`。前置条件五项，缺一拦截：main 分支、工作区干净、HEAD 与 origin/main 一致、HEAD 带精确 tag（tag 即版本号）、tag 已推送至 origin（仅校验 origin，不校验其它远端）。
 
 ## 提交纪律
 
