@@ -383,6 +383,20 @@ func TestExampleYAMLLoads(t *testing.T) {
 	if cfg.RemoteWrite[0].URL != "http://prometheus:9090/api/v1/write" {
 		t.Fatalf("remote_write.url = %q", cfg.RemoteWrite[0].URL)
 	}
+	// The example ships the canonical list format: one named entry, no
+	// deprecation warnings, defaults applied.
+	if len(cfg.RemoteWrite) != 1 {
+		t.Fatalf("remote_write entries = %d, want 1", len(cfg.RemoteWrite))
+	}
+	if cfg.RemoteWrite[0].Name != "primary" {
+		t.Fatalf("remote_write[0].name = %q, want primary", cfg.RemoteWrite[0].Name)
+	}
+	if len(cfg.Warnings) != 0 {
+		t.Fatalf("example warnings = %v, want none (list format is canonical)", cfg.Warnings)
+	}
+	if d := time.Duration(cfg.RemoteWrite[0].Queue.MaxWait); d != time.Second {
+		t.Fatalf("remote_write[0].queue.max_wait = %v, want 1s (default)", d)
+	}
 }
 
 func TestRemoteWriteAuth(t *testing.T) {

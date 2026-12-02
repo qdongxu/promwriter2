@@ -159,120 +159,151 @@ scrape_configs:
   #       regex: __meta_kubernetes_pod_label_(.+)
 
 # ---------------------------------------------------------------------------
-# 推送（RW2-only；单目标；失败有损丢弃，不落盘）
+# 推送（RW2-only；多目的地列表，每条目独立生效；失败有损丢弃，不落盘）
 # ---------------------------------------------------------------------------
 remote_write:
-  url: http://prometheus:9090/api/v1/write    # 必填；接收端需开启
-                                              # --web.enable-remote-write-receiver
+  - name: primary                         # 目的地唯一标识（缺省 rw-<序号>；
+                                          # 发送侧指标的 destination 标签取该值）
+    url: http://prometheus:9090/api/v1/write    # 必填；接收端需开启
+                                                # --web.enable-remote-write-receiver
 
-  # ---- 认证（以下四选一，互斥；语义与 Prometheus 相同）----
-  # bearer_token: TOKEN               # 建议用文件形式避免明文
-  # bearer_token_file: /etc/promwriter/token
-  # basic_auth:
-  #   username: user
-  #   password_file: /etc/promwriter/pass
-  # authorization:
-  #   type: Bearer
-  #   credentials_file: /etc/promwriter/creds
-  # 说明：不做 mTLS——https 接收端按系统 CA 校验。
+    # ---- 认证（以下四选一，互斥；语义与 Prometheus 相同；每条目独立）----
+    # bearer_token: TOKEN               # 建议用文件形式避免明文
+    # bearer_token_file: /etc/promwriter/token
+    # basic_auth:
+    #   username: user
+    #   password_file: /etc/promwriter/pass
+    # authorization:
+    #   type: Bearer
+    #   credentials_file: /etc/promwriter/creds
+    # 说明：不做 mTLS——https 接收端按系统 CA 校验。
 
-  # 自定义请求头。四个保留头禁止设置：Content-Type / Content-Encoding /
-  # X-Prometheus-Remote-Write-Version / User-Agent；配置了 auth 时也不得
-  # 手写 Authorization。
-  # headers:
-  #   X-Tenant: team-a
+    # 自定义请求头。四个保留头禁止设置：Content-Type / Content-Encoding /
+    # X-Prometheus-Remote-Write-Version / User-Agent；配置了 auth 时也不得
+    # 手写 Authorization。
+    # headers:
+    #   X-Tenant: team-a
 
-  # ---- 时钟检查（防虚机快照还原后的时钟漂移；省略整个小节 = 按默认值开启）----
-  # 每 interval 向接收端发一次 HEAD（无 Date 头则改发 GET），读取响应
-  # Date 头计算本地时钟偏差：skew = 服务器时间 − 本地接收时刻 + rtt/2
-  # （正值 = 本地慢），测量误差上限 ≈ rtt/2 + 1s。
-  # |skew| ≤ threshold 才发送；超限或连续 2 次探测失败（UNKNOWN）时拒绝
-  # 入队并清空队列（dropped_samples_total{reason=clock_skew}），恢复后
-  # 自动重开（以测量代替固定 start_delay 等待；门控期间抓取照常运行）。
-  # 偏差以 promwriter_clock_deviation_seconds 上报（绝对值，不带方向；
-  # 方向只写入日志）。上报路径：本进程暴露 /-/clock，内置 job
-  # promwriter-clock 以 interval 周期抓取该端点，经独立旁路直推接收端
-  # ——不排队、不受门控，携带 job/instance 与 external_labels，时间戳取
-  # 服务端（不受本地时钟跳变影响）。两条告警示例：
-  #   abs(promwriter_clock_deviation_seconds) > 300        # 门控（BAD）
-  #   time() - timestamp(promwriter_clock_deviation_seconds) > 120
-  #     or absent(promwriter_clock_deviation_seconds)      # 失联（UNKNOWN）
-  # 后者建议配 for: 10m 吞启动瞬态；lookback-delta（默认 5m）之后
-  # instant 查询返回空，absent 分支因此不可省略。
-  # clock_check:
-  #   enabled: true            # false 关闭
-  #   threshold: 5m            # |skew| 容忍上限（对齐 Prometheus
-  #                            # --query.lookback-delta 默认 5m）
-  #   interval: 30s            # 探测周期，同时是 promwriter-clock 抓取周期
-  #   labels:                  # 内置作业的静态标签，语义同
-  #     dc: dc-01              # static_configs[].labels
-  #   relabel_configs:         # 内置作业的目标级 relabel，VM 语法，
-  #     - target_label: site   # 语义与普通 job 完全一致
-  #       replacement: site-a
-  #   metric_relabel_configs:  # 样本级 relabel，同上
-  #     - source_labels: [__name__]
-  #       regex: ignore_
-  #       action: drop
-  # 注入的内置作业等效于以下配置（自动构造，无需手写；手写同名
-  # job_name 会被加载检查拒绝，以防业务序列绕过门控；上述
-  # labels/relabel 配置复制到该作业的对应字段，external_labels
-  # 照常由旁路 sink 追加）：
-  #   - job_name: promwriter-clock
-  #     metrics_path: /-/clock
-  #     scheme: http
-  #     scrape_interval: 30s      # 跟随 clock_check.interval
-  #     scrape_timeout: 10s       # global scrape_timeout，封顶到 interval
-  #     honor_timestamps: true    # 保留端点给出的服务端时间戳
-  #     enable_zstd: false        # 回环明文抓取，无压缩协商
-  #     static_configs:
-  #       - targets: ["localhost:9199"]   # 由 -http.listen 生成，改监听
-  #                                      # 地址无需同步修改
+    # ---- 第二目的地（高可用示例：任一目的地故障不影响其余）----
+    # 每个条目独立拥有队列/熔断/认证/批参数；扇出时健康目的地零延误入队，
+    # 拥塞目的地最多等待 queue.max_wait 后按 queue_full 丢弃（仅该目的地）。
+    # - name: backup
+    #   url: http://prom-backup:9090/api/v1/write
+    #   queue:
+    #     max_wait: 3s                   # 慢接收端可单独调大等待上界
 
-  # ---- 调优（注释值即默认值，按需修改）----
-  # timeout: 30s              # 单次 POST 尝试超时
-  # shards: 4                 # 并发推送 worker 数（同时在途请求上限）
-  # queue:
-  #   max_pending_samples: 50000
-  #                            # 每 shard 已入队未发送的样本预算。突发抓取
-  #                            # （如 kube-state-metrics 单轮 20-30MB）由它吸收：
-  #                            # 远端健康时队列满 → 背压等待抓取放慢（不丢数据），
-  #                            # 而不是丢弃。内存上界 ≈ 4 shard × 预算 × ~200B
-  # batch:
-  #   samples: 2000           # 每请求样本数阈值
-  #   bytes: 4194304          # 每请求未压缩字节阈值（4MiB）
-  #   flush_interval: 5s      # 非空批次最长等待
-  #   flush_jitter: 1s        # 每 shard 随机错开防共振（不得超过 flush_interval）
-  # retry:
-  #   attempts: 3             # 总尝试次数（含首次）
-  #   min_backoff: 30ms       # 5xx/网络错误的指数退避起点
-  #   max_backoff: 5s         # 退避封顶
-  #   probe_interval: 2s      # 熔断打开期间的探测周期（见下方速查）
-  # flush_on_shutdown: 15s    # 优雅停机时的最后冲刷窗口
+    # ---- 调优（注释值即默认值，按需修改）----
+    # timeout: 30s              # 单次 POST 尝试超时
+    # shards: 4                 # 并发推送 worker 数（同时在途请求上限）
+    # queue:
+    #   max_pending_samples: 50000
+    #                            # 每 shard 已入队未发送的样本预算。突发抓取
+    #                            # （如 kube-state-metrics 单轮 20-30MB）由它吸收：
+    #                            # 远端健康时队列满 → 背压等待抓取放慢（不丢数据），
+    #                            # 而不是丢弃。内存上界 ≈ 4 shard × 预算 × ~200B
+    #   max_wait: 1s             # 扇出对拥塞目的地的等待上界（默认 1s）：
+    #                            # 超过即按 queue_full 丢弃该目的地本轮样本。
+    #                            # 需要旧版"等至抓取超时"的背压行为时调大。
+    #                            # 多目的地时内存上界 = Σ 各条目分项之和
+    # batch:
+    #   samples: 2000           # 每请求样本数阈值
+    #   bytes: 4194304          # 每请求未压缩字节阈值（4MiB）
+    #   flush_interval: 5s      # 非空批次最长等待
+    #   flush_jitter: 1s        # 每 shard 随机错开防共振（不得超过 flush_interval）
+    # retry:
+    #   attempts: 3             # 总尝试次数（含首次）
+    #   min_backoff: 30ms       # 5xx/网络错误的指数退避起点
+    #   max_backoff: 5s         # 退避封顶
+    #   probe_interval: 2s      # 熔断打开期间的探测周期（见下方速查）
+    # flush_on_shutdown: 15s    # 优雅停机时的最后冲刷窗口
+    #                            # （停机窗口取各目的地条目的最大值）
+
+# ---------------------------------------------------------------------------
+# 时钟检查（顶层键，与 remote_write 平级；防虚机快照还原后的时钟漂移；
+# 省略整个小节 = 按默认值开启）
+# ---------------------------------------------------------------------------
+# 全局单例：每 interval 执行一个探测周期，按轮转顺序探测各目的地（携带
+# 各条目的认证），取首个成功读数为当前偏差；一个周期内全部探测失败记为
+# 一次失败周期，连续 2 个失败周期进入 UNKNOWN。单次探测为 HEAD（无
+# Date 头则改发 GET），读取响应 Date 头计算本地时钟偏差：
+# skew = 服务器时间 − 本地接收时刻 + rtt/2（正值 = 本地慢），测量误差
+# 上限 ≈ rtt/2 + 1s。|skew| ≤ threshold 才发送；超限时拒绝入队并清空
+# 全部目的地的队列（dropped_samples_total{reason=clock_skew}），恢复后
+# 自动重开（以测量代替固定 start_delay 等待；门控期间抓取照常运行）。
+# 前提假设各接收端时钟一致（同一 NTP）；个别接收端自身时钟异常会关闭
+# 全局门控，该取舍显式接受（见 docs/remote-write-ha.md §7.2）。
+# 偏差以 promwriter_clock_deviation_seconds 上报（绝对值，不带方向；
+# 方向只写入日志）。上报路径：本进程暴露 /-/clock，内置 job
+# promwriter-clock 以 interval 周期抓取该端点，经每目的地一条的旁路
+# 同步直推全部接收端——不排队、不受门控，携带 job/instance 与
+# external_labels，时间戳取服务端（不受本地时钟跳变影响）。两条告警
+# 示例：
+#   abs(promwriter_clock_deviation_seconds) > 300        # 门控（BAD）
+#   time() - timestamp(promwriter_clock_deviation_seconds) > 120
+#     or absent(promwriter_clock_deviation_seconds)      # 失联（UNKNOWN）
+# 后者建议配 for: 10m 吞启动瞬态；lookback-delta（默认 5m）之后
+# instant 查询返回空，absent 分支因此不可省略。
+# clock_check:
+#   enabled: true            # false 关闭
+#   threshold: 5m            # |skew| 容忍上限（对齐 Prometheus
+#                            # --query.lookback-delta 默认 5m）
+#   interval: 30s            # 探测周期，同时是 promwriter-clock 抓取周期
+#   labels:                  # 内置作业的静态标签，语义同
+#     dc: dc-01              # static_configs[].labels
+#   relabel_configs:         # 内置作业的目标级 relabel，VM 语法，
+#     - target_label: site   # 语义与普通 job 完全一致
+#       replacement: site-a
+#   metric_relabel_configs:  # 样本级 relabel，同上
+#     - source_labels: [__name__]
+#       regex: ignore_
+#       action: drop
+# 注入的内置作业等效于以下配置（自动构造，无需手写；手写同名
+# job_name 会被加载检查拒绝，以防业务序列绕过门控；上述
+# labels/relabel 配置复制到该作业的对应字段，external_labels
+# 照常由旁路 sink 追加）：
+#   - job_name: promwriter-clock
+#     metrics_path: /-/clock
+#     scheme: http
+#     scrape_interval: 30s      # 跟随 clock_check.interval
+#     scrape_timeout: 10s       # global scrape_timeout，封顶到 interval
+#     honor_timestamps: true    # 保留端点给出的服务端时间戳
+#     enable_zstd: false        # 回环明文抓取，无压缩协商
+#     static_configs:
+#       - targets: ["localhost:9199"]   # 由 -http.listen 生成，改监听
+#                                      # 地址无需同步修改
 
 # ---------------------------------------------------------------------------
 # 附：错误恢复与可观测性速查
 #   抓取失败       → up=0，下一轮自动重试（promwriter_scrape_errors_total{job,reason}）
-#   接收端 5xx/断网 → 指数退避重试；429 尊重 Retry-After；4xx 直接丢弃
+#   接收端 5xx/断网 → 指数退避重试；429 尊重 Retry-After；4xx 直接丢弃；
+#                    多目的地时任一接收端故障仅影响该目的地（独立熔断），
+#                    其余目的地正常收数
 #   突发抓取       → 队列吸收（max_pending_samples）；远端追不上时背压，
-#                    抓取放慢（scrape_duration 变长）而不是丢数据
-#   推送持续失败   → 熔断打开（promwriter_shard_breaker_open{shard}=1）：
+#                    抓取放慢（scrape_duration 变长）而不是丢数据；多目的
+#                    地时仅拥塞目的地最多等 queue.max_wait 即丢弃，
+#                    健康目的地零延误
+#   推送持续失败   → 熔断打开（promwriter_shard_breaker_open{destination,shard}=1）：
 #                    不再积压，清空队列快速丢弃（fail fast），每
 #                    probe_interval 探测一次远端（有新数据用新数据，否则空
 #                    请求探活），成功即恢复发送。中断期间数据丢失是有损设计
 #                    的一部分——恢复后从最新数据接上，不重放注定被拒
 #                    （out of order）的历史
-#   本地时钟漂移     → 时钟门控关闭（虚机快照还原后时钟未校准的典型场景）：
-#                    拒绝入队并清空在途队列（reason=clock_skew 快速丢弃），
-#                    仅 promwriter_clock_deviation_seconds（经内置
-#                    promwriter-clock job 与独立旁路，服务端时间戳）继续
-#                    上报；|skew| 回落到 threshold 内或探测恢复后自动重新
-#                    发送（以测量代替固定 start_delay 等待，门控期间抓取
-#                    照常运行）
-#   丢弃计数       → promwriter_dropped_samples_total{reason=...}
-#                    reason ∈ {queue_full（背压等到放弃：抓取超时/停机）,
-#                    breaker_open, clock_skew, non_retryable, out_of_order,
-#                    duplicate, retries_exhausted, scrape_rollback}
+#   本地时钟漂移     → 全局时钟门控关闭（虚机快照还原后时钟未校准的典型
+#                    场景）：拒绝入队并清空在途队列（reason=clock_skew
+#                    快速丢弃），仅 promwriter_clock_deviation_seconds（经
+#                    内置 promwriter-clock job 与独立旁路，服务端时间戳）
+#                    继续上报；|skew| 回落到 threshold 内或探测恢复后自动
+#                    重新发送（以测量代替固定 start_delay 等待，门控期间
+#                    抓取照常运行）
+#   丢弃计数       → promwriter_dropped_samples_total{destination,reason=...}
+#                    reason ∈ {queue_full（拥塞等待超过 queue.max_wait，或
+#                    背压等到放弃：抓取超时/停机）, breaker_open, clock_skew,
+#                    non_retryable, out_of_order, duplicate, retries_exhausted,
+#                    scrape_rollback}
+#   扇出等待       → promwriter_egress_wait_seconds{destination}：拥塞目的
+#                    地的阶段二等待耗时（区分"排水慢"与"吞吐不足"）
 #   热加载         → SIGHUP 或 POST /-/reload；新配置校验失败时旧管线原样继续
 #   自观测         → -http.listen（默认 :9199）的 /metrics、/-/healthy、/-/ready；
 #                    上方自监控 job 默认开启，把 promwriter_* 也推到远端
+#                    （发送侧指标均带 destination 标签）
 # =============================================================================

@@ -44,14 +44,16 @@ promwriter 是一个基于 Prometheus Remote Write 2.0 协议的指标转发器�
 
 ### 可靠性语义
 
-- 允许数据损失，但损失完全可观测：每个被丢弃的样本按原因（队列放弃、熔断丢弃、时钟漂移、4xx 拒绝、重试耗尽等）计数，指标随数据推送至远端，可直接配置告警。
+- 允许数据损失，但损失完全可观测：每个被丢弃的样本按原因（队列放弃、熔断丢弃、时钟漂移、4xx 拒绝、重试耗尽等）计数并携带 `destination` 标签，指标随数据推送至远端，可直接配置告警。
+- **多目的地高可用**：`remote_write` 为目的地列表（每条目独立 URL、认证、队列、熔断、批量参数）。扇出采用两阶段：健康目的地零等待入队（快者优先），拥塞目的地最多等待 `queue.max_wait`（默认 1s）后按 `queue_full` 丢弃——任一接收端故障或拥塞均不影响其余目的地收数。完整设计见 [docs/remote-write-ha.md](docs/remote-write-ha.md)。
 - 远端过载与远端故障采取不同策略：远端仅响应缓慢时，数据在队列中等待，抓取速率自动降低（背压传导），不丢弃数据；远端确认故障时，熔断器打开，快速丢弃积压并周期探测，远端恢复后自动关闭熔断恢复正常推送。
-- 本地时钟漂移防护（`remote_write.clock_check`，默认开启）：周期向接收端探测时钟偏差（读取 HTTP Date 响应头，测量误差上限约为 rtt/2 + 1s）。偏差超过阈值（默认 5m，对齐 Prometheus 查询侧 lookback-delta 默认值）时拒绝发送并清空队列，防止虚机快照还原后时钟未校准阶段产生乱序样本；偏差回落或探测恢复后自动恢复发送，门控期间抓取照常运行。连续 2 次探测失败（UNKNOWN）同样关闭发送。
+- 本地时钟漂移防护（顶层 `clock_check`，默认开启）：全局单例每周期按轮转顺序探测各目的地接收端（读取 HTTP Date 响应头，测量误差上限约为 rtt/2 + 1s），取首个成功读数。偏差超过阈值（默认 5m，对齐 Prometheus 查询侧 lookback-delta 默认值）时拒绝发送并清空队列，防止虚机快照还原后时钟未校准阶段产生乱序样本；偏差回落或探测恢复后自动恢复发送，门控期间抓取照常运行。连续 2 个全失败周期（UNKNOWN）同样关闭发送。
 - 支持热加载（SIGHUP 或 `POST /-/reload`）：新配置校验失败时保持旧配置继续运行，配置错误不会中断采集。
 
 ### 可观测性
 
-- 自监控指标默认随业务数据推送至远端，包括丢弃原因、队列水位、熔断状态、flush 耗时等，排障无需访问运行主机。时钟偏差指标（`promwriter_clock_deviation_seconds`，绝对值）由内置 `promwriter-clock` 抓取作业经独立旁路推送，在时钟门控关闭期间仍以服务端时间戳持续上报，不受本地时钟跳变影响，可直接用于门控与探测失联告警。该序列的标签可经 `clock_check` 下的 `labels` / `relabel_configs` / `metric_relabel_configs` 配置，语法与语义同普通抓取作业；`external_labels` 照常生效。
+- 自监控指标默认随业务数据推送至远端，包括丢弃原因、队列水位、熔断状态、flush 耗时等，排障无需访问运行主机。发送侧指标均携带 `destination` 标签（取 remote_write 条目 name），可按目的地独立聚合；`promwriter_egress_wait_seconds{destination}` 直方图度量扇出阶段二的入队等待耗时，用于区分"单目的地排水慢"（仅该目的地出现高等待）与"总体吞吐不足"（全部目的地同步出现高等待）。
+- 时钟偏差指标（`promwriter_clock_deviation_seconds`，绝对值）由内置 `promwriter-clock` 抓取作业经独立旁路推送，在时钟门控关闭期间仍以服务端时间戳持续上报，不受本地时钟跳变影响，可直接用于门控与探测失联告警。该序列的标签可经 `clock_check` 下的 `labels` / `relabel_configs` / `metric_relabel_configs` 配置，语法与语义同普通抓取作业；`external_labels` 照常生效。
 
 ## 快速开始
 
@@ -69,7 +71,7 @@ make build
 
 HTTP 端点：`/metrics`（自监控指标）、`/-/healthy`、`/-/ready`、`POST /-/reload`（热加载）、`/debug/pprof/`。示例配置默认包含自监控作业（抓取自身 `:9199/metrics`），将 `promwriter_*` 指标一并推送至远端。
 
-配置语法与完整示例见 [promwriter_example.yml](promwriter_example.yml)：抓取部分兼容 Prometheus 原生语法，relabel 部分支持 VictoriaMetrics 扩展规则，remote_write 部分为本项目的推送配置。
+配置语法与完整示例见 [promwriter_example.yml](promwriter_example.yml)：抓取部分兼容 Prometheus 原生语法，relabel 部分支持 VictoriaMetrics 扩展规则，remote_write 部分为本项目的推送配置（列表格式，每个目的地一个条目）。
 
 ## 开发指南
 
@@ -102,8 +104,9 @@ internal/
   relabel/     labels ⇄ VM prompb.Label 转换 + relabel 结果 LRU 缓存
   sink/        appender（honor 合并、VM metric relabel、limits、
                水位线微批、staleness 跟踪）
-  sender/      RW2 发送：shard 队列/背压/熔断、批构建（symbol 表）、
-               HTTP 客户端（重试矩阵）、metadata 去重
+  sender/      RW2 发送：多目的地扇出（两阶段 fanout）、每目的地
+               shard 队列/背压/熔断、批构建（symbol 表）、
+               HTTP 客户端（重试矩阵）、时钟探测旁路（lane）
   observation/ promwriter_* 自监控指标
 ```
 
