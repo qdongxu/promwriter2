@@ -54,7 +54,7 @@ func rwCfg(url string, mutate func(*config.RemoteWriteConfig)) *config.RemoteWri
 		Headers: map[string]string{"X-Custom": "v1"},
 		Timeout: model.Duration(30 * time.Second),
 		Shards:  4,
-		Queue:  config.QueueConfig{MaxPendingSamples: 10000},
+		Queue:   config.QueueConfig{MaxPendingSamples: 10000},
 		Batch: config.BatchConfig{
 			Samples:       2000,
 			Bytes:         4 << 20,
@@ -662,5 +662,57 @@ func TestClient4xxDropReasons(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestShardTryAdd(t *testing.T) {
+	// The three tryAdd outcomes the egress fanout depends on: budget
+	// available (accepted, no count), queue full (congested, no count),
+	// breaker open or clock gated (refused, counted exactly once there).
+	m := newTestMetrics()
+	cfg := rwCfg("http://unused.invalid", func(c *config.RemoteWriteConfig) {
+		c.Queue.MaxPendingSamples = 1
+	})
+	client := NewClient(cfg.URL, nil, time.Second, 1, time.Millisecond, 5*time.Millisecond, m, testLogger())
+	sh := newShard(0, cfg, client, nil, m, testLogger())
+
+	// Budget available: accepted, not congested.
+	s1 := seriesOf("ta", parser.Sample{Value: 1, Timestamp: 1})
+	if accepted, congested := sh.tryAdd(s1); !accepted || congested {
+		t.Fatalf("tryAdd = %v/%v, want accepted/not congested", accepted, congested)
+	}
+
+	// Queue full (no worker draining): congested — retryable, uncounted.
+	s2 := seriesOf("ta", parser.Sample{Value: 2, Timestamp: 2})
+	if accepted, congested := sh.tryAdd(s2); accepted || !congested {
+		t.Fatalf("tryAdd = %v/%v, want refused/congested", accepted, congested)
+	}
+	if n := testutil.ToFloat64(m.DroppedSamples.WithLabelValues("queue_full")); n != 0 {
+		t.Errorf("queue_full counted %v on tryAdd, want 0 (counting happens on the bounded wait giving up)", n)
+	}
+
+	// Breaker open: refused, non-congested, counted breaker_open.
+	sh.setBreaker(true)
+	s3 := seriesOf("ta", parser.Sample{Value: 3, Timestamp: 3})
+	if accepted, congested := sh.tryAdd(s3); accepted || congested {
+		t.Fatalf("tryAdd = %v/%v, want refused/not congested with breaker open", accepted, congested)
+	}
+	if n := testutil.ToFloat64(m.DroppedSamples.WithLabelValues("breaker_open")); n != 1 {
+		t.Errorf("breaker_open counted %v, want 1", n)
+	}
+
+	// Clock gate closed: refused, non-congested, counted clock_skew.
+	mon, err := NewClockMonitor(cfg, clockCfg(time.Minute, time.Second), testLogger())
+	if err != nil {
+		t.Fatalf("NewClockMonitor: %v", err)
+	}
+	t.Cleanup(mon.cancel)
+	mon.allow.Store(false)
+	sh2 := newShard(1, cfg, client, mon, m, testLogger())
+	if accepted, congested := sh2.tryAdd(s1); accepted || congested {
+		t.Fatalf("tryAdd = %v/%v, want refused/not congested with the gate closed", accepted, congested)
+	}
+	if n := testutil.ToFloat64(m.DroppedSamples.WithLabelValues("clock_skew")); n != 1 {
+		t.Errorf("clock_skew counted %v, want 1", n)
 	}
 }

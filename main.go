@@ -15,6 +15,7 @@ import (
 	"os/signal"
 	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -98,7 +99,7 @@ var errReloadFatal = errors.New("fatal reload error")
 // 关闭时为 nil。
 type pipeline struct {
 	cfg       *config.Config
-	sender    *sender.Sender
+	sender    *sender.Fanout
 	sink      *sink.Sink
 	disc      *discovery.Manager // 引用，用于 fallback 时回滚 ApplyConfig
 	pools     map[string]*scrape.Pool
@@ -183,11 +184,14 @@ func run(configFile, httpListen string, logger *slog.Logger) error {
 		return fmt.Errorf("initial pipeline: %w", err)
 	}
 	close(ready)
+	names := make([]string, len(rt.cfg.RemoteWrite))
+	for i, rw := range rt.cfg.RemoteWrite {
+		names[i] = rw.Name
+	}
 	logger.Info("pipeline started",
 		"scrape_jobs", len(rt.cfg.ScrapeConfigs),
 		"destinations", len(rt.cfg.RemoteWrite),
-		"remote_write", rt.cfg.RemoteWrite[0].URL,
-		"shards", rt.cfg.RemoteWrite[0].Shards)
+		"destination_names", strings.Join(names, ","))
 
 	// ---- 事件循环 ----
 	for {
@@ -302,15 +306,12 @@ func buildPipeline(cfg *config.Config, dm *discovery.Manager, parent context.Con
 	// clock check 关闭时三者均为 nil（InjectClockJob 未注入该 job，
 	// 旁路分支不会触发）。
 	//
-	// 阶段 1 过渡：sender 与时钟探测仅使用序号 0 条目（多目的地扇出
-	// 在后续提交接入；clock_check 已为全局顶层键）。
+	// 阶段 2 前时钟仍为单探测点：ClockMonitor 与 ClockLane 均使用序
+	// 号 0 条目，门控为全局（全部 Sender 共享同一实例）；多目的地轮
+	// 询探测在阶段 4 接入（clock_check 已为全局顶层键）。
 	if len(cfg.RemoteWrite) == 0 {
 		cancel()
 		return nil, fmt.Errorf("sender: remote_write needs at least one entry")
-	}
-	if len(cfg.RemoteWrite) > 1 {
-		logger.Warn("multi-destination remote_write parsed; egress fanout not wired yet, forwarding to the first entry only",
-			"destinations", len(cfg.RemoteWrite), "active", cfg.RemoteWrite[0].Name)
 	}
 	var clockMon *sender.ClockMonitor
 	var clockSink *sink.Sink
@@ -329,14 +330,25 @@ func buildPipeline(cfg *config.Config, dm *discovery.Manager, parent context.Con
 		clockSink = sink.NewSink(lane, cfg.Global.ExternalLabels, metrics, logger)
 	}
 
-	sd, err := sender.New(cfg.RemoteWrite[0], clockMon, metrics, logger)
-	if err != nil {
-		cancel()
-		return nil, fmt.Errorf("sender: %w", err)
+	// 每目的地一个对称的 Sender（独立分片队列/熔断/Client/认证），
+	// 共享全局 ClockMonitor 的门控；Fanout 以两阶段扇出注入 sink。
+	senders := make([]*sender.Sender, len(cfg.RemoteWrite))
+	for i, rw := range cfg.RemoteWrite {
+		sd, err := sender.New(rw, clockMon, metrics, logger.With("destination", rw.Name))
+		if err != nil {
+			cancel()
+			// 已构造的目的地随管线 ctx 退出；此处为启动/热加载失败路径。
+			for _, s := range senders[:i] {
+				s.Close(context.Background())
+			}
+			return nil, fmt.Errorf("sender[%q]: %w", rw.Name, err)
+		}
+		senders[i] = sd
 	}
-	sk := sink.NewSink(sd, cfg.Global.ExternalLabels, metrics, logger)
+	fan := sender.NewFanout(senders)
+	sk := sink.NewSink(fan, cfg.Global.ExternalLabels, metrics, logger)
 
-	rt := &pipeline{cfg: cfg, sender: sd, sink: sk, disc: dm, clockMon: clockMon, clockSink: clockSink, pools: map[string]*scrape.Pool{}, cancel: cancel}
+	rt := &pipeline{cfg: cfg, sender: fan, sink: sk, disc: dm, clockMon: clockMon, clockSink: clockSink, pools: map[string]*scrape.Pool{}, cancel: cancel}
 
 	// discovery → targets → pools（管线 ctx 取消后消费者退出；SyncCh 本身
 	// 属于进程级 discovery manager，保持打开）。

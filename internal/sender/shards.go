@@ -78,6 +78,18 @@ func (s *Sender) Add(ctx context.Context, series parser.Series) bool {
 	return sh.add(ctx, series)
 }
 
+// TryAdd enqueues one series without ever blocking. The second return
+// distinguishes the two false cases for the egress fanout: congested=true
+// means the queue is full but the remote is healthy (a bounded Add wait may
+// still succeed); congested=false means the breaker is open or the clock
+// gate is closed — the samples were already counted as dropped and a wait
+// cannot help.
+func (s *Sender) TryAdd(series parser.Series) (accepted, congested bool) {
+	h := series.Labels.Hash()
+	sh := s.shards[int(h%uint64(len(s.shards)))]
+	return sh.tryAdd(series)
+}
+
 // Close stops all shards after a final flush bounded by the given context.
 // The clock monitor, if any, is stopped by the pipeline after this.
 func (s *Sender) Close(flushCtx context.Context) {
@@ -165,37 +177,51 @@ func (sh *shard) updateQueueGauge() {
 	sh.metrics.ShardQueueLength.WithLabelValues(sh.shardLabel).Set(float64(sh.pending.Load()))
 }
 
-func (sh *shard) add(ctx context.Context, series parser.Series) bool {
+// tryAdd attempts a non-blocking enqueue. Returns (true, false) when the
+// series was queued. Returns (false, true) when the queue is full but the
+// remote is healthy (congested: retryable by a bounded wait). Returns
+// (false, false) when the breaker is open or the clock gate is closed —
+// the sample count is dropped and counted here, so callers must not
+// double-count it.
+func (sh *shard) tryAdd(series parser.Series) (accepted, congested bool) {
 	n := int64(len(series.Samples) + len(series.Histogram))
+	// Environment error confirmed: fail fast, no queuing.
+	if sh.open.Load() {
+		sh.metrics.DroppedSamples.WithLabelValues("breaker_open").Add(float64(n))
+		return false, false
+	}
+	// Clock gate closed (skew beyond threshold or UNKNOWN): the local
+	// clock is untrustworthy, so nothing is enqueued either.
+	if !sh.clock.allowed() {
+		sh.metrics.DroppedSamples.WithLabelValues("clock_skew").Add(float64(n))
+		return false, false
+	}
+	if sh.pending.Load()+n <= sh.maxPending {
+		select {
+		case sh.queue <- series:
+			sh.pending.Add(n)
+			return true, false
+		default:
+			// Slot raced away; caller falls back to the bounded wait.
+		}
+	}
+	return false, true
+}
+
+func (sh *shard) add(ctx context.Context, series parser.Series) bool {
 	for {
-		// Environment error confirmed: fail fast, no queuing.
-		if sh.open.Load() {
-			sh.metrics.DroppedSamples.WithLabelValues("breaker_open").Add(float64(n))
-			return false
-		}
-		// Clock gate closed (skew beyond threshold or UNKNOWN): the local
-		// clock is untrustworthy, so nothing is enqueued either.
-		if !sh.clock.allowed() {
-			sh.metrics.DroppedSamples.WithLabelValues("clock_skew").Add(float64(n))
-			return false
-		}
-		if sh.pending.Load()+n <= sh.maxPending {
-			select {
-			case sh.queue <- series:
-				sh.pending.Add(n)
-				return true
-			default:
-				// Slot raced away; fall through to the wait below.
-			}
+		accepted, congested := sh.tryAdd(series)
+		if accepted || !congested {
+			return accepted
 		}
 		// Healthy remote, queue full: backpressure. Wait for the worker to
 		// drain, staying interruptible by the producer and by shutdown.
 		select {
 		case <-ctx.Done():
-			sh.metrics.DroppedSamples.WithLabelValues("queue_full").Add(float64(n))
+			sh.metrics.DroppedSamples.WithLabelValues("queue_full").Add(float64(len(series.Samples) + len(series.Histogram)))
 			return false
 		case <-sh.stopCh:
-			sh.metrics.DroppedSamples.WithLabelValues("queue_full").Add(float64(n))
+			sh.metrics.DroppedSamples.WithLabelValues("queue_full").Add(float64(len(series.Samples) + len(series.Histogram)))
 			return false
 		case <-time.After(backpressurePoll):
 			// Re-check breaker state and budget.

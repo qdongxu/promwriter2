@@ -10,10 +10,10 @@ import (
 	"log/slog"
 	"sort"
 
+	vmprompb "github.com/VictoriaMetrics/VictoriaMetrics/lib/prompb"
+	"github.com/VictoriaMetrics/VictoriaMetrics/lib/promrelabel"
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/prometheus/model/labels"
-	"github.com/VictoriaMetrics/VictoriaMetrics/lib/promrelabel"
-	vmprompb "github.com/VictoriaMetrics/VictoriaMetrics/lib/prompb"
 
 	"promwriter/internal/observation"
 	"promwriter/internal/parser"
@@ -37,9 +37,9 @@ type Stats struct {
 // Limits mirrors the scrape limits enforced by the appender (post-relabel,
 // like the reference implementation).
 type Limits struct {
-	SampleLimit         int
-	LabelLimit          int
-	LabelNameLengthLimit int
+	SampleLimit           int
+	LabelLimit            int
+	LabelNameLengthLimit  int
 	LabelValueLengthLimit int
 }
 
@@ -341,7 +341,10 @@ func (a *Appender) checkLimits(final labels.Labels) error {
 }
 
 // flush sends the micro-batch to the sender. It can block on backpressure
-// (healthy remote, full queue); the scrape context bounds the wait.
+// (healthy remote, full queue); the scrape context bounds the wait. The
+// return value of Add is not consulted: every drop (queue_full,
+// breaker_open, clock_skew) is counted exactly once on the destination
+// side, and a false here must not add a second count.
 func (a *Appender) flush() {
 	if len(a.batch) == 0 {
 		return
@@ -349,15 +352,12 @@ func (a *Appender) flush() {
 	for h, entries := range a.batch {
 		for _, e := range entries {
 			md := a.familyMetadata(e.labels)
-			ok := a.sink.sender.Add(a.dataCtx, parser.Series{
+			a.sink.sender.Add(a.dataCtx, parser.Series{
 				Labels:    e.labels,
 				Samples:   e.samples,
 				Exemplars: e.exemplars,
 				Metadata:  md,
 			})
-			if !ok {
-				a.sink.metrics.DroppedSamples.WithLabelValues("queue_full").Add(float64(len(e.samples)))
-			}
 		}
 		delete(a.batch, h)
 	}
