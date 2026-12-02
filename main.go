@@ -21,6 +21,9 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+	// 注册 promhttp 的 zstd 扩展（client_golang v1.21 起 opt-in）：
+	// /metrics 端点对声明 zstd 的抓取方提供 zstd 响应（SpeedFastest 级）。
+	_ "github.com/prometheus/client_golang/prometheus/promhttp/zstd"
 
 	"promwriter/internal/config"
 	"promwriter/internal/discovery"

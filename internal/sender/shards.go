@@ -24,10 +24,11 @@ import (
 // confirms a failing remote (fail fast, probe to recover) or the producer
 // itself gives up (scrape timeout, shutdown).
 type Sender struct {
-	cfg    *config.RemoteWriteConfig
-	client *Client
-	shards []*shard
-	wg     sync.WaitGroup
+	cfg     *config.RemoteWriteConfig
+	client  *Client
+	clock   *clockMonitor
+	shards  []*shard
+	wg      sync.WaitGroup
 	metrics *observation.Metrics
 	logger  *slog.Logger
 }
@@ -58,15 +59,26 @@ func New(cfg *config.RemoteWriteConfig, metrics *observation.Metrics, logger *sl
 		metrics,
 		logger,
 	)
+	// Clock check (default on: config.Load materializes an absent
+	// clock_check section, so a non-nil Clock here went through the
+	// defaults pipeline). The gate starts closed and opens on the first
+	// in-tolerance probe, so startup data is not sent with an
+	// uncalibrated clock.
+	var clock *clockMonitor
+	if cfg.Clock != nil && cfg.Clock.IsEnabled() {
+		clock = newClockMonitor(cfg, headers, metrics, logger)
+		go clock.run()
+	}
 	s := &Sender{
-		cfg:    cfg,
-		client: client,
-		shards: make([]*shard, cfg.Shards),
+		cfg:     cfg,
+		client:  client,
+		clock:   clock,
+		shards:  make([]*shard, cfg.Shards),
 		metrics: metrics,
 		logger:  logger,
 	}
 	for i := range s.shards {
-		s.shards[i] = newShard(i, cfg, client, metrics, logger)
+		s.shards[i] = newShard(i, cfg, client, clock, metrics, logger)
 		s.wg.Add(1)
 		go s.shards[i].run(&s.wg)
 	}
@@ -84,7 +96,8 @@ func (s *Sender) Add(ctx context.Context, series parser.Series) bool {
 	return sh.add(ctx, series)
 }
 
-// Close stops all shards after a final flush bounded by the given context.
+// Close stops all shards after a final flush bounded by the given context,
+// then stops the clock monitor.
 func (s *Sender) Close(flushCtx context.Context) {
 	for _, sh := range s.shards {
 		sh.stop()
@@ -99,6 +112,9 @@ func (s *Sender) Close(flushCtx context.Context) {
 	case <-flushCtx.Done():
 		s.logger.Warn("shutdown flush timed out; remaining queued data dropped")
 	}
+	if s.clock != nil {
+		s.clock.stop()
+	}
 }
 
 // shard is one hash-partitioned queue with a single worker. It carries a
@@ -110,6 +126,7 @@ type shard struct {
 	idx      int
 	queue    chan parser.Series
 	client   *Client
+	clock      *clockMonitor // nil: clock check disabled
 	batch    *Batcher
 	cfg      *config.RemoteWriteConfig
 	metrics  *observation.Metrics
@@ -130,7 +147,7 @@ const breakerThreshold = 2
 // while waiting for queue room.
 const backpressurePoll = 20 * time.Millisecond
 
-func newShard(idx int, cfg *config.RemoteWriteConfig, client *Client, metrics *observation.Metrics, logger *slog.Logger) *shard {
+func newShard(idx int, cfg *config.RemoteWriteConfig, client *Client, clock *clockMonitor, metrics *observation.Metrics, logger *slog.Logger) *shard {
 	maxPending := int64(cfg.Queue.MaxPendingSamples)
 	sh := &shard{
 		idx:     idx,
@@ -139,6 +156,7 @@ func newShard(idx int, cfg *config.RemoteWriteConfig, client *Client, metrics *o
 		// series are bounded by the pending counter below.
 		queue:   make(chan parser.Series, maxPending),
 		client:  client,
+		clock:      clock,
 		batch:   newBatcher(cfg.Batch.Samples, cfg.Batch.Bytes, newMetadataCache()),
 		cfg:     cfg,
 		metrics: metrics,
@@ -174,6 +192,12 @@ func (sh *shard) add(ctx context.Context, series parser.Series) bool {
 		// Environment error confirmed: fail fast, no queuing.
 		if sh.open.Load() {
 			sh.metrics.DroppedSamples.WithLabelValues("breaker_open").Add(float64(n))
+			return false
+		}
+		// Clock gate closed (skew beyond threshold or UNKNOWN): the local
+		// clock is untrustworthy, so nothing is enqueued either.
+		if !sh.clock.allowed() {
+			sh.metrics.DroppedSamples.WithLabelValues("clock_skew").Add(float64(n))
 			return false
 		}
 		if sh.pending.Load()+n <= sh.maxPending {
@@ -241,12 +265,23 @@ func (sh *shard) run(wg *sync.WaitGroup) {
 		select {
 		case series := <-sh.queue:
 			sh.pending.Add(-int64(len(series.Samples) + len(series.Histogram)))
+			// Residue enqueued before the gate closed: discard, never send.
+			if !sh.clock.allowed() {
+				sh.metrics.DroppedSamples.WithLabelValues("clock_skew").Add(float64(len(series.Samples) + len(series.Histogram)))
+				continue
+			}
 			sh.batch.Add(series)
 			if sh.batch.ShouldFlush() {
 				ok, _ := sh.flush(context.Background())
 				sh.afterFlush(ok)
 			}
 		case <-ticker.C:
+			if !sh.clock.allowed() {
+				// Gated: discard whatever was batched or queued before the
+				// gate closed, then keep draining.
+				sh.dropAll("clock_skew")
+				continue
+			}
 			if !sh.batch.Empty() {
 				ok, _ := sh.flush(context.Background())
 				sh.afterFlush(ok)
@@ -283,6 +318,12 @@ func (sh *shard) afterFlush(ok bool) {
 // open) an empty request probes the remote's liveness instead, so recovery
 // never depends on incoming data.
 func (sh *shard) probe() {
+	// Gated: no data may be sent, including probe batches. Breaker recovery
+	// testing resumes once the clock gate opens.
+	if !sh.clock.allowed() {
+		sh.dropAll("clock_skew")
+		return
+	}
 	for {
 		select {
 		case series := <-sh.queue:
@@ -311,7 +352,13 @@ func (sh *shard) probe() {
 }
 
 // drainAndFlush is the shutdown path: consume the queue, then flush once.
+// Gated (clock untrustworthy): discard instead — a final flush must not
+// deliver samples stamped by a wrong clock.
 func (sh *shard) drainAndFlush() {
+	if !sh.clock.allowed() {
+		sh.dropAll("clock_skew")
+		return
+	}
 	for {
 		select {
 		case series := <-sh.queue:

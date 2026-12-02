@@ -36,6 +36,15 @@ type ScrapeConfig struct {
 	RelabelConfigs       []*promrelabel.RelabelConfig `yaml:"relabel_configs,omitempty"`
 	MetricRelabelConfigs []*promrelabel.RelabelConfig `yaml:"metric_relabel_configs,omitempty"`
 
+	// EnableZstd advertises zstd in Accept-Encoding (gzip kept as the
+	// q-degraded fallback) and decodes Content-Encoding: zstd responses.
+	// Defaults to true: an absent YAML key keeps it on, an explicit false
+	// opts out. The advertisement takes effect only together with
+	// enable_compression; with compression off no Accept-Encoding
+	// preference is sent, and a zstd reply from a target that ignores
+	// that is still decoded.
+	EnableZstd bool `yaml:"enable_zstd,omitempty"`
+
 	// ParsedRelabelConfigs is the compiled target-relabel ruleset.
 	ParsedRelabelConfigs *promrelabel.ParsedConfigs `yaml:"-"`
 	// ParsedMetricRelabelConfigs is the compiled metric-relabel ruleset.

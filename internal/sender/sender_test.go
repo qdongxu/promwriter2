@@ -466,7 +466,7 @@ func TestShardBackpressure(t *testing.T) {
 	cfg := rwCfg("http://unused.invalid", func(c *config.RemoteWriteConfig) {
 		c.Queue.MaxPendingSamples = 4
 	})
-	sh := newShard(0, cfg, nil, m, testLogger())
+	sh := newShard(0, cfg, nil, nil, m, testLogger())
 	for i := 0; i < 4; i++ {
 		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 		ok := sh.add(ctx, seriesOf("bp_metric", parser.Sample{Value: float64(i), Timestamp: int64(i)}))

@@ -64,6 +64,7 @@ scrape_configs:
     # honor_timestamps: true            # false=忽略暴露侧时间戳，改用抓取时刻
     # track_timestamps_staleness: false # true=显式时间戳系列也参与 staleness 标记
     # enable_compression: true          # Accept-Encoding: gzip
+    # enable_zstd: true                 # 默认 true；enable_compression=true 时发送 "zstd, gzip;q=0.9"（q 差序）并解码 zstd 响应；显式 false 关闭
     # body_size_limit: 0                # 0=不限制；单位字节（按解压后计数）
     # sample_limit: 0                   # 单次抓取样本数上限，超限整次失败
     # label_limit: 0                    # 每系列标签数上限
@@ -181,6 +182,20 @@ remote_write:
   # headers:
   #   X-Tenant: team-a
 
+  # ---- 时钟检查（防虚机快照还原后的时钟漂移；省略整个小节 = 按默认值开启）----
+  # 每 interval 向接收端发一次 HEAD（无 Date 头则改发 GET），读取响应
+  # Date 头计算本地时钟偏差：skew = 服务器时间 − 本地接收时刻 + rtt/2
+  # （正值 = 本地慢），测量误差上限 ≈ rtt/2 + 1s。
+  # |skew| ≤ threshold 才发送；超限时拒绝入队并清空队列
+  # （dropped_samples_total{reason=clock_skew}），偏差回落自动恢复。
+  # 门控关闭期间仅 promwriter_clock_skew_seconds（服务端时间戳）继续上报。
+  # clock_check:
+  #   enabled: true            # false 关闭
+  #   threshold: 5m            # |skew| 容忍上限（对齐 Prometheus
+  #                            # --query.lookback-delta 默认 5m）
+  #   interval: 30s            # 探测周期；连续 2 次探测失败（UNKNOWN）
+  #                            # 同样关闭发送，恢复后自动开启
+
   # ---- 调优（注释值即默认值，按需修改）----
   # timeout: 30s              # 单次 POST 尝试超时
   # shards: 4                 # 并发推送 worker 数（同时在途请求上限）
@@ -214,10 +229,16 @@ remote_write:
 #                    请求探活），成功即恢复发送。中断期间数据丢失是有损设计
 #                    的一部分——恢复后从最新数据接上，不重放注定被拒
 #                    （out of order）的历史
+#   本地时钟漂移     → 时钟门控关闭（虚机快照还原后时钟未校准的典型场景）：
+#                    拒绝入队并清空在途队列（reason=clock_skew 快速丢弃），
+#                    仅 promwriter_clock_skew_seconds（服务端时间戳）与
+#                    promwriter_time_probe_success 继续上报；|skew| 回落到
+#                    threshold 内或探测恢复后自动重新发送（以测量代替
+#                    固定 start_delay 等待，门控期间抓取照常运行）
 #   丢弃计数       → promwriter_dropped_samples_total{reason=...}
 #                    reason ∈ {queue_full（背压等到放弃：抓取超时/停机）,
-#                    breaker_open, non_retryable, out_of_order, duplicate,
-#                    retries_exhausted, scrape_rollback}
+#                    breaker_open, clock_skew, non_retryable, out_of_order,
+#                    duplicate, retries_exhausted, scrape_rollback}
 #   热加载         → SIGHUP 或 POST /-/reload；新配置校验失败时旧管线原样继续
 #   自观测         → -http.listen（默认 :9199）的 /metrics、/-/healthy、/-/ready；
 #                    上方自监控 job 默认开启，把 promwriter_* 也推到远端

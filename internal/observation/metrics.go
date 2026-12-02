@@ -10,7 +10,8 @@ import (
 // registry served at /metrics; they never enter the remote write stream.
 type Metrics struct {
 	// DroppedSamples counts samples dropped by the lossy pipeline.
-	// reason: queue_full | non_retryable | retries_exhausted | scrape_rollback.
+	// reason: queue_full | breaker_open | clock_skew | non_retryable |
+	// retries_exhausted | scrape_rollback.
 	DroppedSamples *prometheus.CounterVec
 	// SentSamples counts samples successfully delivered via RW2.
 	SentSamples prometheus.Counter
@@ -30,6 +31,13 @@ type Metrics struct {
 	ScrapeDuration *prometheus.HistogramVec
 	// ScrapeErrors counts scrape failures per job and reason.
 	ScrapeErrors *prometheus.CounterVec
+	// ClockSkew is the difference between the local clock and the remote
+	// write receiver's clock, in seconds, from the last successful probe
+	// (positive = local clock behind the receiver).
+	ClockSkew prometheus.Gauge
+	// TimeProbeSuccess reports the last clock probe result: 1 succeeded,
+	// 0 failed (receiver unreachable or no parseable Date header).
+	TimeProbeSuccess prometheus.Gauge
 }
 
 // New creates and registers the metrics on reg.
@@ -38,7 +46,7 @@ func New(reg prometheus.Registerer) *Metrics {
 	return &Metrics{
 		DroppedSamples: factory.NewCounterVec(prometheus.CounterOpts{
 			Name: "promwriter_dropped_samples_total",
-			Help: "Samples dropped by the lossy pipeline, by reason (queue_full, non_retryable, retries_exhausted, scrape_rollback).",
+			Help: "Samples dropped by the lossy pipeline, by reason (queue_full, breaker_open, clock_skew, non_retryable, out_of_order, duplicate, retries_exhausted, scrape_rollback).",
 		}, []string{"reason"}),
 		SentSamples: factory.NewCounter(prometheus.CounterOpts{
 			Name: "promwriter_sent_samples_total",
@@ -74,5 +82,13 @@ func New(reg prometheus.Registerer) *Metrics {
 			Name: "promwriter_scrape_errors_total",
 			Help: "Scrape failures by job and reason (fetch, parse, limit).",
 		}, []string{"job", "reason"}),
+		ClockSkew: factory.NewGauge(prometheus.GaugeOpts{
+			Name: "promwriter_clock_skew_seconds",
+			Help: "Difference between the local clock and the remote write receiver's clock in seconds, from the last successful probe (positive = local clock behind the receiver).",
+		}),
+		TimeProbeSuccess: factory.NewGauge(prometheus.GaugeOpts{
+			Name: "promwriter_time_probe_success",
+			Help: "Whether the last remote write clock probe succeeded (1) or failed (0: receiver unreachable or no parseable Date header).",
+		}),
 	}
 }

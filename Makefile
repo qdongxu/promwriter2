@@ -9,7 +9,7 @@ LDFLAGS := -s -w -X main.version=$(VERSION) -X main.commit=$(COMMIT)
 # 目标平台：macos arm64, linux amd64/arm64
 PLATFORMS := darwin/arm64 linux/amd64 linux/arm64
 
-# release 需 fetch 远端比对一致性；origin 是自签 gitea，fetch 要关闭证书校验。
+# release 需联网校验远端一致性；origin 是自签 gitea，fetch/ls-remote 要关闭证书校验。
 # 若日后 origin 换为正规 CA 远端：make release GIT_FETCH_SSL=
 GIT_FETCH_SSL ?= -c http.sslVerify=false
 
@@ -20,7 +20,7 @@ GIT_FETCH_SSL ?= -c http.sslVerify=false
 build: ## 构建本机平台产物 → bin/
 	go build -trimpath -ldflags '$(LDFLAGS)' -o bin/$(BINARY) .
 
-release: ## 发布：检查(main/干净/与远端一致/HEAD有tag) → 全平台编译打包 → dist/*.tar.gz
+release: ## 发布：检查(main/干净/与远端一致/HEAD有tag且已推origin) → 全平台编译打包 → dist/*.tar.gz
 	@set -e; \
 	branch=$$(git rev-parse --abbrev-ref HEAD); \
 	if [ "$$branch" != "main" ]; then \
@@ -41,6 +41,10 @@ release: ## 发布：检查(main/干净/与远端一致/HEAD有tag) → 全平�
 	tag=$$(git describe --exact-match --tags HEAD 2>/dev/null || true); \
 	if [ -z "$$tag" ]; then \
 		echo "release: HEAD 上没有 tag（git tag v0.1.0 并 git push origin v0.1.0）"; \
+		exit 1; \
+	fi; \
+	if [ -z "$$(git $(GIT_FETCH_SSL) ls-remote origin "refs/tags/$$tag")" ]; then \
+		echo "release: tag $$tag 在本地存在但未推送至 origin（git push origin $$tag）"; \
 		exit 1; \
 	fi; \
 	echo "release: main @ $$tag — 检查通过"; \
