@@ -82,3 +82,33 @@ func (l *ClockLane) Add(ctx context.Context, series parser.Series) bool {
 	}
 	return ctx.Err() == nil
 }
+
+// ClockLaneFanout delivers the clock series to every destination's lane
+// sequentially: one synchronous send per destination per flush. The
+// bypass does not use the two-phase fanout — lanes have no queue, so
+// there is no congestion to bound-wait for; the total flush time is
+// bounded by the scrape context (scrape timeout <= interval), which is
+// why the destination count is recommended to stay at <= 4. It must
+// serve only the injected clock job, exactly like a single lane.
+type ClockLaneFanout struct {
+	lanes []*ClockLane
+}
+
+// NewClockLaneFanout wraps one lane per destination.
+func NewClockLaneFanout(lanes []*ClockLane) *ClockLaneFanout {
+	return &ClockLaneFanout{lanes: lanes}
+}
+
+// Add sends the series through every lane in order and returns the
+// logical AND of the deliveries: false only when the scrape context is
+// done mid-flight. A failed send inside one lane does not fail the
+// fanout — the other lanes still deliver, and the next scrape retries.
+func (f *ClockLaneFanout) Add(ctx context.Context, series parser.Series) bool {
+	all := true
+	for _, l := range f.lanes {
+		if !l.Add(ctx, series) {
+			all = false
+		}
+	}
+	return all
+}

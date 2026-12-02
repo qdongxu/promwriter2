@@ -76,7 +76,7 @@ func clockSrv(t *testing.T) (url string, offset *atomic.Int64, posts *[][]byte) 
 func newMonitor(t *testing.T, url string, threshold, interval time.Duration) *ClockMonitor {
 	t.Helper()
 	cfg := rwCfg(url, nil)
-	m, err := NewClockMonitor(cfg, clockCfg(threshold, interval), testLogger())
+	m, err := NewClockMonitor([]*config.RemoteWriteConfig{cfg}, clockCfg(threshold, interval), testLogger())
 	if err != nil {
 		t.Fatalf("NewClockMonitor: %v", err)
 	}
@@ -319,6 +319,185 @@ func TestClockLaneSendFailureDrops(t *testing.T) {
 	}
 }
 
+// newMultiMonitor builds a monitor over one destination per URL, with
+// probing driven by hand via probeAndAct (no run goroutine).
+func newMultiMonitor(t *testing.T, threshold, interval time.Duration, urls ...string) *ClockMonitor {
+	t.Helper()
+	cfgs := make([]*config.RemoteWriteConfig, len(urls))
+	for i, u := range urls {
+		cfgs[i] = rwCfg(u, nil)
+	}
+	m, err := NewClockMonitor(cfgs, clockCfg(threshold, interval), testLogger())
+	if err != nil {
+		t.Fatalf("NewClockMonitor: %v", err)
+	}
+	t.Cleanup(m.cancel)
+	return m
+}
+
+func TestClockMonitorPollsAllDestinations(t *testing.T) {
+	// Destination A always fails (offset < 0 aborts the connection), B is
+	// healthy: the first successful reading wins, so the gate opens via B.
+	urlA, offA, _ := clockSrv(t)
+	urlB, offB, _ := clockSrv(t)
+	offA.Store(-1)
+	offB.Store(0)
+	m := newMultiMonitor(t, 30*time.Second, 1*time.Second, urlA, urlB)
+
+	if m.allowed() {
+		t.Fatal("gate must start closed (UNKNOWN before the first probe)")
+	}
+	m.probeAndAct()
+	if !m.allowed() {
+		t.Fatal("a successful reading from any destination must open the gate")
+	}
+	if _, _, ok := m.Snapshot(); !ok {
+		t.Fatal("snapshot must exist after a successful reading")
+	}
+}
+
+func TestClockMonitorAllFailCyclesGate(t *testing.T) {
+	// A is permanently dead; a cycle counts as failed only when every
+	// probe fails: two consecutive all-fail cycles close the gate, and a
+	// recovery on any single destination reopens it.
+	urlA, offA, _ := clockSrv(t)
+	urlB, offB, _ := clockSrv(t)
+	offA.Store(-1)
+	offB.Store(0)
+	m := newMultiMonitor(t, 30*time.Second, 1*time.Second, urlA, urlB)
+
+	m.probeAndAct()
+	if !m.allowed() {
+		t.Fatal("gate must be open after a successful cycle")
+	}
+
+	// One all-fail cycle (A dead, B blips): tolerated, gate stays open.
+	offB.Store(-1)
+	m.probeAndAct()
+	if !m.allowed() {
+		t.Fatal("a single all-fail cycle must not close the gate")
+	}
+
+	// Second consecutive all-fail cycle: gate closed (UNKNOWN). The
+	// snapshot freezes at the last successful reading.
+	m.probeAndAct()
+	if m.allowed() {
+		t.Fatal("two consecutive all-fail cycles must close the gate")
+	}
+
+	// Recovery on B reopens the gate even though A stays dead.
+	offB.Store(0)
+	m.probeAndAct()
+	if !m.allowed() {
+		t.Fatal("a successful reading on any destination must reopen the gate")
+	}
+}
+
+func TestClockMonitorRotationAdvances(t *testing.T) {
+	// A answers with a Date header; B answers without one (its probe
+	// fails after the HEAD→GET fallback, two connections). The rotation
+	// start advances every cycle: cycle 1 probes A first (success, cycle
+	// ends), cycle 2 probes B first (fail) then A, cycle 3 probes A
+	// first again. Counting observed methods pins the rotation.
+	urlA, methodsA := rawClockSrv(t, func(string) string {
+		return "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nDate: " +
+			time.Now().UTC().Format(http.TimeFormat) + "\r\n\r\n"
+	})
+	urlB, methodsB := rawClockSrv(t, func(string) string {
+		return "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+	})
+	m := newMultiMonitor(t, time.Minute, 1*time.Second, urlA, urlB)
+
+	m.probeAndAct()
+	m.probeAndAct()
+	m.probeAndAct()
+
+	if !m.allowed() {
+		t.Fatal("A's reading must keep the gate open")
+	}
+	if n := len(*methodsA); n != 3 {
+		t.Fatalf("destination A probed %d times, want 3 (once per cycle)", n)
+	}
+	if n := len(*methodsB); n != 2 {
+		t.Fatalf("destination B probed %d times, want 2 (one HEAD+GET probe, cycle 2 only)", n)
+	}
+}
+
+// mustLane builds a clock lane for url or fails the test.
+func mustLane(t *testing.T, url string, metrics *observation.Metrics) *ClockLane {
+	t.Helper()
+	lane, err := NewClockLane(rwCfg(url, nil), metrics, testLogger())
+	if err != nil {
+		t.Fatalf("NewClockLane: %v", err)
+	}
+	return lane
+}
+
+func TestClockLaneFanoutDeliversToAll(t *testing.T) {
+	urlA, _, postsA := clockSrv(t)
+	urlB, _, postsB := clockSrv(t)
+	metrics := newTestMetrics()
+	fan := NewClockLaneFanout([]*ClockLane{
+		mustLane(t, urlA, metrics),
+		mustLane(t, urlB, metrics),
+	})
+
+	// One scrape of /-/clock: the same series reaches both destinations.
+	ts := time.Now().UnixMilli()
+	series := parser.Series{
+		Labels: lb(
+			"__name__", ClockDeviationMetric,
+			"job", "promwriter-clock",
+			"instance", "localhost:9199",
+		),
+		Samples:  []parser.Sample{{Value: 12.5, Timestamp: ts}},
+		Metadata: &parser.Metadata{Type: model.MetricTypeGauge, Help: ClockDeviationHelp},
+	}
+	if !fan.Add(context.Background(), series) {
+		t.Fatal("fanout Add must deliver while the context is alive")
+	}
+	if len(*postsA) != 1 || len(*postsB) != 1 {
+		t.Fatalf("lane posts = %d/%d, want 1/1", len(*postsA), len(*postsB))
+	}
+	for name, posts := range map[string]*[][]byte{"a": postsA, "b": postsB} {
+		req := decodeRW2(t, (*posts)[0])
+		got := findSeries(t, req, "__name__", ClockDeviationMetric, "job", "promwriter-clock", "instance", "localhost:9199")
+		if len(got.Samples) != 1 {
+			t.Fatalf("lane %s samples = %d, want 1", name, len(got.Samples))
+		}
+		if got.Samples[0].Value != 12.5 {
+			t.Errorf("lane %s sample value = %v, want 12.5", name, got.Samples[0].Value)
+		}
+		if got.Samples[0].Timestamp != ts {
+			t.Errorf("lane %s sample timestamp = %d, want %d", name, got.Samples[0].Timestamp, ts)
+		}
+	}
+}
+
+func TestClockLaneFanoutSurvivesDeadLane(t *testing.T) {
+	url, _, posts := clockSrv(t)
+	metrics := newTestMetrics()
+	// One dead lane (connection refused) must not fail the fanout: the
+	// healthy lane still delivers and Add reports delivery while the
+	// context is alive.
+	dead := rwCfg("http://127.0.0.1:1/api/v1/write", func(c *config.RemoteWriteConfig) {
+		c.Timeout = model.Duration(time.Second)
+	})
+	deadLane, err := NewClockLane(dead, metrics, testLogger())
+	if err != nil {
+		t.Fatalf("NewClockLane: %v", err)
+	}
+	fan := NewClockLaneFanout([]*ClockLane{deadLane, mustLane(t, url, metrics)})
+
+	series := seriesOf(ClockDeviationMetric, parser.Sample{Value: 1, Timestamp: time.Now().UnixMilli()})
+	if !fan.Add(context.Background(), series) {
+		t.Fatal("Add must report delivery while the context is alive")
+	}
+	if len(*posts) != 1 {
+		t.Fatalf("healthy lane posts = %d, want 1", len(*posts))
+	}
+}
+
 func TestSenderClockGate(t *testing.T) {
 	url, offset, _ := clockSrv(t)
 	cfg := rwCfg(url, func(c *config.RemoteWriteConfig) {
@@ -326,7 +505,7 @@ func TestSenderClockGate(t *testing.T) {
 	})
 	metrics := newTestMetrics()
 	offset.Store(600) // 10m skew: gated from the first probe
-	m, err := NewClockMonitor(cfg, clockCfg(30*time.Second, 50*time.Millisecond), testLogger())
+	m, err := NewClockMonitor([]*config.RemoteWriteConfig{cfg}, clockCfg(30*time.Second, 50*time.Millisecond), testLogger())
 	if err != nil {
 		t.Fatalf("NewClockMonitor: %v", err)
 	}
@@ -366,7 +545,7 @@ func newGatedShard(t *testing.T) (*shard, *ClockMonitor, *observation.Metrics) {
 	metrics := newTestMetrics()
 	dm := destMetrics(metrics)
 	client := NewClient(cfg.URL, nil, time.Second, 1, 10*time.Millisecond, 50*time.Millisecond, dm, testLogger())
-	m, err := NewClockMonitor(cfg, clockCfg(time.Minute, 1*time.Second), testLogger())
+	m, err := NewClockMonitor([]*config.RemoteWriteConfig{cfg}, clockCfg(time.Minute, 1*time.Second), testLogger())
 	if err != nil {
 		t.Fatalf("NewClockMonitor: %v", err)
 	}
@@ -420,7 +599,7 @@ func TestShardRunDropsQueuedWhileGated(t *testing.T) {
 	metrics := newTestMetrics()
 	dm := destMetrics(metrics)
 	client := NewClient(cfg.URL, nil, time.Second, 1, 10*time.Millisecond, 50*time.Millisecond, dm, testLogger())
-	m, err := NewClockMonitor(cfg, clockCfg(time.Minute, 1*time.Second), testLogger())
+	m, err := NewClockMonitor([]*config.RemoteWriteConfig{cfg}, clockCfg(time.Minute, 1*time.Second), testLogger())
 	if err != nil {
 		t.Fatalf("NewClockMonitor: %v", err)
 	}

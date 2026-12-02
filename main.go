@@ -306,9 +306,9 @@ func buildPipeline(cfg *config.Config, dm *discovery.Manager, parent context.Con
 	// clock check 关闭时三者均为 nil（InjectClockJob 未注入该 job，
 	// 旁路分支不会触发）。
 	//
-	// 阶段 2 前时钟仍为单探测点：ClockMonitor 与 ClockLane 均使用序
-	// 号 0 条目，门控为全局（全部 Sender 共享同一实例）；多目的地轮
-	// 询探测在阶段 4 接入（clock_check 已为全局顶层键）。
+	// 时钟检查为全局单例：ClockMonitor 持全部目的地的探测端点逐周期
+	// 轮询（首个成功读数生效，门控全局共享）；ClockLane 每目的地一条，
+	// 时钟序列同步扇出送达全部目的地（设计 7 节）。
 	if len(cfg.RemoteWrite) == 0 {
 		cancel()
 		return nil, fmt.Errorf("sender: remote_write needs at least one entry")
@@ -316,18 +316,23 @@ func buildPipeline(cfg *config.Config, dm *discovery.Manager, parent context.Con
 	var clockMon *sender.ClockMonitor
 	var clockSink *sink.Sink
 	if cfg.ClockCheck != nil && cfg.ClockCheck.IsEnabled() {
-		mon, merr := sender.NewClockMonitor(cfg.RemoteWrite[0], cfg.ClockCheck, logger)
+		mon, merr := sender.NewClockMonitor(cfg.RemoteWrite, cfg.ClockCheck, logger)
 		if merr != nil {
 			cancel()
 			return nil, fmt.Errorf("clock monitor: %w", merr)
 		}
-		lane, lerr := sender.NewClockLane(cfg.RemoteWrite[0], metrics, logger)
-		if lerr != nil {
-			cancel()
-			return nil, fmt.Errorf("clock lane: %w", lerr)
+		lanes := make([]*sender.ClockLane, len(cfg.RemoteWrite))
+		for i, rw := range cfg.RemoteWrite {
+			lane, lerr := sender.NewClockLane(rw, metrics, logger)
+			if lerr != nil {
+				// lane 无后台 goroutine，无需清理；monitor 由管线 ctx 取消。
+				cancel()
+				return nil, fmt.Errorf("clock lane[%q]: %w", rw.Name, lerr)
+			}
+			lanes[i] = lane
 		}
 		clockMon = mon
-		clockSink = sink.NewSink(lane, cfg.Global.ExternalLabels, metrics, logger)
+		clockSink = sink.NewSink(sender.NewClockLaneFanout(lanes), cfg.Global.ExternalLabels, metrics, logger)
 	}
 
 	// 每目的地一个对称的 Sender（独立分片队列/熔断/Client/认证），

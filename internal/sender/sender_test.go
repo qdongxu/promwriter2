@@ -710,7 +710,7 @@ func TestShardTryAdd(t *testing.T) {
 	}
 
 	// Clock gate closed: refused, non-congested, counted clock_skew.
-	mon, err := NewClockMonitor(cfg, clockCfg(time.Minute, time.Second), testLogger())
+	mon, err := NewClockMonitor([]*config.RemoteWriteConfig{cfg}, clockCfg(time.Minute, time.Second), testLogger())
 	if err != nil {
 		t.Fatalf("NewClockMonitor: %v", err)
 	}
