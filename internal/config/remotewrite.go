@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/VictoriaMetrics/VictoriaMetrics/lib/promrelabel"
 	"github.com/prometheus/common/config"
 	"github.com/prometheus/common/model"
 )
@@ -90,6 +91,25 @@ type ClockCheckConfig struct {
 	// Interval is the probe period; the gate follows the latest
 	// successful probe. Default 30s.
 	Interval model.Duration `yaml:"interval,omitempty"`
+
+	// Labels are static labels for the injected promwriter-clock job's
+	// target. Semantically identical to static_configs[].labels of an
+	// ordinary job: merged into the discovered label set before target
+	// relabeling, never overriding higher-priority labels.
+	Labels map[string]string `yaml:"labels,omitempty"`
+
+	// RelabelConfigs holds target relabel rules for the injected job,
+	// decoded by the same VictoriaMetrics parser as ordinary scrape jobs
+	// (see load.go), so syntax and semantics are identical.
+	RelabelConfigs []*promrelabel.RelabelConfig `yaml:"-"`
+	// MetricRelabelConfigs holds sample relabel rules for the injected
+	// job, identical in syntax and semantics to ordinary scrape jobs.
+	MetricRelabelConfigs []*promrelabel.RelabelConfig `yaml:"-"`
+
+	// ParsedRelabelConfigs is the compiled target-relabel ruleset.
+	ParsedRelabelConfigs *promrelabel.ParsedConfigs `yaml:"-"`
+	// ParsedMetricRelabelConfigs is the compiled metric-relabel ruleset.
+	ParsedMetricRelabelConfigs *promrelabel.ParsedConfigs `yaml:"-"`
 }
 
 // IsEnabled reports whether the clock check is active: a nil section or a

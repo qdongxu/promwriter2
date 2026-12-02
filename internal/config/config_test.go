@@ -757,6 +757,100 @@ remote_write:
 	}
 }
 
+func TestClockCheckLabelMachinery(t *testing.T) {
+	cfg, err := LoadBytes([]byte(`
+global:
+  external_labels:
+    env: e2e
+scrape_configs:
+  - job_name: j1
+    static_configs:
+      - targets: ["a:1"]
+remote_write:
+  url: http://x/api/v1/write
+  clock_check:
+    interval: 5s
+    labels:
+      dc: dc-01
+      cluster: main
+    relabel_configs:
+      - source_labels: [dc]
+        regex: dc-01
+        target_label: site
+        replacement: site-a
+        action: replace
+      - if: '{dc="dc-02"}'
+        action: drop
+    metric_relabel_configs:
+      - source_labels: [__name__]
+        regex: nomatch_.*
+        action: drop
+`))
+	if err != nil {
+		t.Fatalf("LoadBytes: %v", err)
+	}
+	clk := cfg.RemoteWrite.Clock
+	if len(clk.Labels) != 2 || clk.Labels["dc"] != "dc-01" || clk.Labels["cluster"] != "main" {
+		t.Errorf("clock_check labels = %v, want dc=dc-01 and cluster=main", clk.Labels)
+	}
+	if len(clk.RelabelConfigs) != 2 {
+		t.Errorf("relabel_configs = %d rules, want 2 (VM if-expression accepted)", len(clk.RelabelConfigs))
+	}
+	if clk.ParsedRelabelConfigs == nil {
+		t.Error("ParsedRelabelConfigs not compiled")
+	}
+	if len(clk.MetricRelabelConfigs) != 1 || clk.ParsedMetricRelabelConfigs == nil {
+		t.Errorf("metric_relabel_configs = %d rules, want 1 compiled", len(clk.MetricRelabelConfigs))
+	}
+
+	if err := cfg.InjectClockJob(":9199"); err != nil {
+		t.Fatalf("InjectClockJob: %v", err)
+	}
+	sc := cfg.ScrapeConfigs[1]
+	if sc.JobName != ClockJobName {
+		t.Fatalf("injected job_name = %q", sc.JobName)
+	}
+	static, ok := sc.ServiceDiscoveryConfigs[0].(discovery.StaticConfig)
+	if !ok || len(static) != 1 {
+		t.Fatalf("injected discovery = %T, want one static group", sc.ServiceDiscoveryConfigs[0])
+	}
+	if got, want := string(static[0].Labels["dc"]), "dc-01"; got != want {
+		t.Errorf("static group label dc = %q, want %q", got, want)
+	}
+	if got, want := string(static[0].Labels["cluster"]), "main"; got != want {
+		t.Errorf("static group label cluster = %q, want %q", got, want)
+	}
+	if len(sc.RelabelConfigs) != len(clk.RelabelConfigs) {
+		t.Errorf("injected relabel_configs = %d rules, want %d", len(sc.RelabelConfigs), len(clk.RelabelConfigs))
+	}
+	if sc.ParsedRelabelConfigs != clk.ParsedRelabelConfigs {
+		t.Error("injected ParsedRelabelConfigs differs from clock_check's compiled ruleset")
+	}
+	if sc.ParsedMetricRelabelConfigs != clk.ParsedMetricRelabelConfigs {
+		t.Error("injected ParsedMetricRelabelConfigs differs from clock_check's compiled ruleset")
+	}
+}
+
+func TestClockCheckBadRelabelRejected(t *testing.T) {
+	_, err := LoadBytes([]byte(`
+scrape_configs:
+  - job_name: j1
+    static_configs:
+      - targets: ["a:1"]
+remote_write:
+  url: http://x/api/v1/write
+  clock_check:
+    relabel_configs:
+      - action: nosuchaction
+`))
+	if err == nil {
+		t.Fatal("an invalid clock_check relabel rule must be rejected")
+	}
+	if !strings.Contains(err.Error(), "relabel_configs") {
+		t.Errorf("error %q does not mention relabel_configs", err)
+	}
+}
+
 func TestInjectClockJobDisabledNoop(t *testing.T) {
 	cfg, err := LoadBytes([]byte(`
 scrape_configs:

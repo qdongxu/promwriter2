@@ -25,20 +25,21 @@ func Load(filename string) (*Config, error) {
 
 // LoadBytes parses and validates configuration from raw YAML.
 //
-// scrape_configs entries need "node surgery": the VictoriaMetrics relabel
-// extensions (relabel_configs / metric_relabel_configs) are not valid fields
-// of the Prometheus ScrapeConfig decoder, so each entry is first parsed into
-// an ordered generic map; the VM keys are split off; the remainder is
-// re-serialized and strictly decoded by the reference Prometheus decoder
-// (keeping all of its defaults and validation), while the split-off keys are
-// decoded by the VictoriaMetrics decoder. The embedded Prometheus
+// scrape_configs entries and the remote_write section need "node surgery":
+// the VictoriaMetrics relabel extensions (relabel_configs /
+// metric_relabel_configs, including clock_check's) are not valid fields of
+// the corresponding strict decoders, so each node is first parsed into an
+// ordered generic map; the VM keys are split off; the remainder is
+// re-serialized and strictly decoded by the reference decoder (keeping all
+// of its defaults and validation), while the split-off keys are decoded by
+// the VictoriaMetrics decoder. The embedded Prometheus
 // ScrapeConfig.RelabelConfigs is therefore always nil, and target/metric
 // relabeling is performed exclusively by the VM engine.
 func LoadBytes(data []byte) (*Config, error) {
 	var raw struct {
-		Global        *GlobalConfig    `yaml:"global,omitempty"`
+		Global        *GlobalConfig     `yaml:"global,omitempty"`
 		ScrapeConfigs []goyaml.MapSlice `yaml:"scrape_configs,omitempty"`
-		RemoteWrite   *RemoteWriteConfig `yaml:"remote_write,omitempty"`
+		RemoteWrite   goyaml.MapSlice   `yaml:"remote_write,omitempty"`
 	}
 	if err := goyaml.UnmarshalStrict(data, &raw); err != nil {
 		return nil, fmt.Errorf("parsing YAML: %w", err)
@@ -48,7 +49,13 @@ func LoadBytes(data []byte) (*Config, error) {
 	if raw.Global != nil {
 		cfg.Global = *raw.Global
 	}
-	cfg.RemoteWrite = raw.RemoteWrite
+	if raw.RemoteWrite != nil {
+		rw, err := decodeRemoteWrite(raw.RemoteWrite)
+		if err != nil {
+			return nil, fmt.Errorf("remote_write: %w", err)
+		}
+		cfg.RemoteWrite = rw
+	}
 
 	for _, ms := range raw.ScrapeConfigs {
 		sc, err := decodeScrapeConfig(ms)
@@ -62,6 +69,106 @@ func LoadBytes(data []byte) (*Config, error) {
 		return nil, err
 	}
 	return cfg, nil
+}
+
+// decodeRemoteWrite performs the node surgery on the remote_write section:
+// clock_check is split off (its VM relabel keys need the VictoriaMetrics
+// decoder), the remainder is strictly decoded into RemoteWriteConfig.
+func decodeRemoteWrite(ms goyaml.MapSlice) (*RemoteWriteConfig, error) {
+	var clockRaw interface{}
+	clockPresent := false
+	pruned := goyaml.MapSlice{}
+	for _, item := range ms {
+		key, _ := item.Key.(string)
+		if key == "clock_check" {
+			clockRaw = item.Value
+			clockPresent = true
+			continue
+		}
+		pruned = append(pruned, item)
+	}
+
+	rwBytes, err := goyaml.Marshal(pruned)
+	if err != nil {
+		return nil, fmt.Errorf("re-serializing remote_write: %w", err)
+	}
+	rw := &RemoteWriteConfig{}
+	if err := goyaml.UnmarshalStrict(rwBytes, rw); err != nil {
+		return nil, fmt.Errorf("decoding remote_write: %w", err)
+	}
+	rw.Clock, err = decodeClockCheck(clockRaw, clockPresent)
+	if err != nil {
+		return nil, fmt.Errorf("clock_check: %w", err)
+	}
+	return rw, nil
+}
+
+// decodeClockCheck performs the node surgery on the clock_check section.
+// The VM relabel keys (relabel_configs / metric_relabel_configs) are split
+// off and decoded by the same decodeVMRelabels path as ordinary scrape
+// jobs, so clock_check relabel rules accept exactly the same syntax and
+// carry exactly the same semantics. A present-but-null section yields the
+// zero config (all defaults); an absent section yields nil.
+func decodeClockCheck(raw interface{}, present bool) (*ClockCheckConfig, error) {
+	if !present {
+		return nil, nil
+	}
+	ms, ok := raw.(goyaml.MapSlice)
+	if !ok {
+		if raw == nil {
+			return &ClockCheckConfig{}, nil
+		}
+		return nil, fmt.Errorf("must be a map")
+	}
+
+	var relabelRaw, metricRelabelRaw interface{}
+	pruned := goyaml.MapSlice{}
+	for _, item := range ms {
+		key, _ := item.Key.(string)
+		switch key {
+		case "relabel_configs":
+			relabelRaw = item.Value
+			continue
+		case "metric_relabel_configs":
+			metricRelabelRaw = item.Value
+			continue
+		}
+		pruned = append(pruned, item)
+	}
+
+	clkBytes, err := goyaml.Marshal(pruned)
+	if err != nil {
+		return nil, fmt.Errorf("re-serializing clock_check: %w", err)
+	}
+	clk := &ClockCheckConfig{}
+	if err := goyaml.UnmarshalStrict(clkBytes, clk); err != nil {
+		return nil, fmt.Errorf("decoding clock_check: %w", err)
+	}
+
+	clk.RelabelConfigs, err = decodeVMRelabels(relabelRaw)
+	if err != nil {
+		return nil, fmt.Errorf("relabel_configs: %w", err)
+	}
+	clk.MetricRelabelConfigs, err = decodeVMRelabels(metricRelabelRaw)
+	if err != nil {
+		return nil, fmt.Errorf("metric_relabel_configs: %w", err)
+	}
+
+	if len(clk.RelabelConfigs) > 0 {
+		parsed, err := promrelabel.ParseRelabelConfigs(deref(clk.RelabelConfigs))
+		if err != nil {
+			return nil, fmt.Errorf("relabel_configs: %w", err)
+		}
+		clk.ParsedRelabelConfigs = parsed
+	}
+	if len(clk.MetricRelabelConfigs) > 0 {
+		parsed, err := promrelabel.ParseRelabelConfigs(deref(clk.MetricRelabelConfigs))
+		if err != nil {
+			return nil, fmt.Errorf("metric_relabel_configs: %w", err)
+		}
+		clk.ParsedMetricRelabelConfigs = parsed
+	}
+	return clk, nil
 }
 
 // decodeScrapeConfig performs the node surgery on one scrape_config entry.

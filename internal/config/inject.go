@@ -27,6 +27,12 @@ const ClockMetricsPath = "/-/clock"
 // is the -http.listen address, normalized for local scraping (":9199"
 // becomes "localhost:9199"). No job is injected when clock check is
 // disabled.
+//
+// clock_check's labels / relabel_configs / metric_relabel_configs are
+// carried by the injected job as the ordinary ScrapeConfig fields, so
+// their syntax (same VM decoder) and semantics (same execution paths)
+// match ordinary scrape jobs exactly. The job_name remains reserved: the
+// customization entry is clock_check, never scrape_configs.
 func (c *Config) InjectClockJob(listen string) error {
 	if c.RemoteWrite == nil || c.RemoteWrite.Clock == nil || !c.RemoteWrite.Clock.IsEnabled() {
 		return nil
@@ -55,6 +61,17 @@ func (c *Config) InjectClockJob(listen string) error {
 		addr = "localhost" + addr
 	}
 
+	// clock_check's label machinery is carried by the injected job as the
+	// ordinary ScrapeConfig fields, so the exact same code paths execute:
+	// static group labels merge in discovery, ParsedRelabelConfigs drives
+	// target relabeling, ParsedMetricRelabelConfigs drives sample
+	// relabeling, and external labels are applied by the clock sink.
+	clk := c.RemoteWrite.Clock
+	static := model.LabelSet{}
+	for k, v := range clk.Labels {
+		static[model.LabelName(k)] = model.LabelValue(v)
+	}
+
 	c.ScrapeConfigs = append(c.ScrapeConfigs, &ScrapeConfig{
 		ScrapeConfig: promconfig.ScrapeConfig{
 			JobName:          ClockJobName,
@@ -68,11 +85,16 @@ func (c *Config) InjectClockJob(listen string) error {
 				discovery.StaticConfig{
 					{
 						Targets: []model.LabelSet{{model.AddressLabel: model.LabelValue(addr)}},
+						Labels:  static,
 						Source:  ClockJobName,
 					},
 				},
 			},
 		},
+		RelabelConfigs:             clk.RelabelConfigs,
+		MetricRelabelConfigs:       clk.MetricRelabelConfigs,
+		ParsedRelabelConfigs:       clk.ParsedRelabelConfigs,
+		ParsedMetricRelabelConfigs: clk.ParsedMetricRelabelConfigs,
 		// Plain HTTP on loopback; no Accept-Encoding negotiation needed.
 		EnableZstd: false,
 	})

@@ -204,6 +204,29 @@ remote_write:
   #   threshold: 5m            # |skew| 容忍上限（对齐 Prometheus
   #                            # --query.lookback-delta 默认 5m）
   #   interval: 30s            # 探测周期，同时是 promwriter-clock 抓取周期
+  #   labels:                  # 内置作业的静态标签，语义同
+  #     dc: dc-01              # static_configs[].labels
+  #   relabel_configs:         # 内置作业的目标级 relabel，VM 语法，
+  #     - target_label: site   # 语义与普通 job 完全一致
+  #       replacement: site-a
+  #   metric_relabel_configs:  # 样本级 relabel，同上
+  #     - source_labels: [__name__]
+  #       regex: ignore_
+  #       action: drop
+  # 注入的内置作业等效于以下配置（自动构造，无需手写；手写同名
+  # job_name 会被加载检查拒绝，以防业务序列绕过门控；上述
+  # labels/relabel 配置复制到该作业的对应字段，external_labels
+  # 照常由旁路 sink 追加）：
+  #   - job_name: promwriter-clock
+  #     metrics_path: /-/clock
+  #     scheme: http
+  #     scrape_interval: 30s      # 跟随 clock_check.interval
+  #     scrape_timeout: 10s       # global scrape_timeout，封顶到 interval
+  #     honor_timestamps: true    # 保留端点给出的服务端时间戳
+  #     enable_zstd: false        # 回环明文抓取，无压缩协商
+  #     static_configs:
+  #       - targets: ["localhost:9199"]   # 由 -http.listen 生成，改监听
+  #                                      # 地址无需同步修改
 
   # ---- 调优（注释值即默认值，按需修改）----
   # timeout: 30s              # 单次 POST 尝试超时

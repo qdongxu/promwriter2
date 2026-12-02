@@ -189,7 +189,7 @@ socket ──► gzip.Reader/zstd.Decoder ──► bufio 窗口(256KB) ──�
 
 - 偏差上报链路（`clock.go` 快照 + `config/inject.go` 注入 + `sender/lane.go` 旁路，门控关闭期间唯一流出数据）：
   - **快照**：monitor 在每次成功探测后持有 `promwriter_clock_deviation_seconds` 的值（**绝对值**，方向只写入日志）与该次服务端时间戳；进程暴露 `/-/clock` 端点（text 0.0.4 格式，HELP/TYPE 恒在，首测成功前无样本行）。探测连续失败期间快照冻结（值与时间戳不变）。
-  - **注入**：config 层经 `InjectClockJob` 追加内置抓取作业 `promwriter-clock`（job_name 保留，注入先于 finalize，用户配置同名作业被既有重复检查拒绝）：metrics_path `/-/clock`、抓取周期 = `clock_check.interval`、静态目标为归一化后的本机 `-http.listen` 地址（前缀 `:` 补 `localhost`）、`honor_timestamps: true`。appender 因此保留样本自带的服务端时间戳，显式时间戳序列默认不参与 staleness 标记——本地时钟跳变不影响该序列的时序。
+  - **注入**：config 层经 `InjectClockJob` 追加内置抓取作业 `promwriter-clock`（job_name 保留，注入先于 finalize，用户配置同名作业被既有重复检查拒绝）：metrics_path `/-/clock`、抓取周期 = `clock_check.interval`、静态目标为归一化后的本机 `-http.listen` 地址（前缀 `:` 补 `localhost`）、`honor_timestamps: true`。appender 因此保留样本自带的服务端时间戳，显式时间戳序列默认不参与 staleness 标记——本地时钟跳变不影响该序列的时序。`clock_check` 下的 `labels`（→ 静态组标签，语义同 `static_configs[].labels`）、`relabel_configs`（→ `RelabelConfigs`/`ParsedRelabelConfigs`）与 `metric_relabel_configs`（→ `MetricRelabelConfigs`/`ParsedMetricRelabelConfigs`）复制到注入作业的同名字段，由与普通作业相同的解码器（load.go 的 VM 手术路径）与执行路径（BuildTargets、pool metric relabel）处理——语法与语义完全同构；自定义入口收敛于 `clock_check`，scrape_configs 不开放该作业名的用户声明。
   - **旁路**：该作业的 pool 在管线构建时改挂独立 sink `ClockLane`（复用 Client 与 Batcher，attempts=1）直推接收端——**不排队、不受门控**，标签注入（job/instance/external_labels/metric_relabel）与业务指标完全同一机制。发送失败即丢弃并记日志，不计数：重试语义由抓取周期承载（下一轮以新快照重试）。探测与抓取同周期、相位独立漂移，接收端偶发收到同 (时间戳, 值) 重复样本，TSDB 按 no-op 处理。
   - **安全不变量**：旁路仅服务内置作业，不存在用户可配的旁路开关——用户 job 无法获得门控豁免，非 OK 门控期间主发送路径全丢弃的语义保持纯净。
 - `batch.go`：每请求独立 `writev2.SymbolsTable`（`SymbolizeLabels` 自动去重、首元素空串、labels 字典序——规范 MUST）；float 与 histogram 拆分为不同 TimeSeries（规范 MUST NOT 混装）；批内按系列归并排序；samples 按时间戳升序（规范 MUST）。flush 触发三条件（任一满足）：样本数（默认 2000）/ 序列化估算字节（默认 4MiB）/ `flush_interval + rand[0, flush_jitter)`。
@@ -312,6 +312,11 @@ remote_write:                          # 单对象
     threshold: 5m              # |skew| 容忍上限
     interval: 30s              # 探测周期（连续 2 次失败进入 UNKNOWN 门控），
                                # 同时是内置 promwriter-clock 作业的抓取周期
+    labels:                    # 内置作业静态标签（同 static_configs[].labels）
+      dc: dc-01
+    relabel_configs:           # 内置作业目标级 relabel（VM 语法，同普通作业）
+      - target_label: site
+        replacement: site-a
 
 scrape_configs:
   - job_name: node
@@ -426,7 +431,7 @@ promwriter/                           # module promwriter（二进制名与 modu
 
 ## 13. 实现状态与后续路线
 
-> 当前状态（2026-12）：下列里程碑的实现与测试已全部完成——`go build ./...`、`go vet ./...`、`go test ./... -count=1`（含 `-race` 于 config/scrape/sink/sender）全部通过（config/parser/relabel/scrape/sink/sender 六包测试 + E2E 全链路）。2026-12 增补：拉取侧 `enable_zstd`（默认 true；zstd 解码与 q 差序协商头）及自观测 /metrics 的 zstd 响应，含配置解析校验与 E2E 用例；`remote_write.clock_check` 时钟检查门控（默认开启；探测/三态门控，含门控开合、连续失败、GET 回退与配置解析用例）；时钟偏差指标重构为 `promwriter_clock_deviation_seconds`（绝对值）——经 `/-/clock` 端点、内置 `promwriter-clock` 作业与独立旁路（attempts=1，服务端时间戳）推送，`/metrics` 不再暴露时钟 gauge，UNKNOWN 判定改用 `timestamp()`/`absent()` 告警表达式，含端点输出、旁路投递、标签注入、作业注入用例，并完成全链路冒烟验证（门控开合、探测失联、关停 flush 路径）。以下保留为设计演进记录与后续增强路线。
+> 当前状态（2026-12）：下列里程碑的实现与测试已全部完成——`go build ./...`、`go vet ./...`、`go test ./... -count=1`（含 `-race` 于 config/scrape/sink/sender）全部通过（config/parser/relabel/scrape/sink/sender 六包测试 + E2E 全链路）。2026-12 增补：拉取侧 `enable_zstd`（默认 true；zstd 解码与 q 差序协商头）及自观测 /metrics 的 zstd 响应，含配置解析校验与 E2E 用例；`remote_write.clock_check` 时钟检查门控（默认开启；探测/三态门控，含门控开合、连续失败、GET 回退与配置解析用例）；时钟偏差指标重构为 `promwriter_clock_deviation_seconds`（绝对值）——经 `/-/clock` 端点、内置 `promwriter-clock` 作业与独立旁路（attempts=1，服务端时间戳）推送，`/metrics` 不再暴露时钟 gauge，UNKNOWN 判定改用 `timestamp()`/`absent()` 告警表达式，含端点输出、旁路投递、标签注入、作业注入用例，并完成全链路冒烟验证（门控开合、探测失联、关停 flush 路径）；`clock_check` 新增 labels / relabel_configs / metric_relabel_configs 三项标签机制——经同一 VM 解码器解析并复制进注入作业的同名字段，执行路径与普通抓取作业完全一致（静态组标签、目标重标签、样本重标签），external_labels 照常生效，`scrape_configs` 中 `promwriter-clock` 作业名保留拒绝，入口收敛于 `clock_check`（含配置解析与 E2E 标签链路用例）。以下保留为设计演进记录与后续增强路线。
 
 | 里程碑 | 状态 | 内容 |
 |---|---|---|

@@ -17,6 +17,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -27,6 +28,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/common/model"
 	promconfig "github.com/prometheus/prometheus/config"
+	promdiscovery "github.com/prometheus/prometheus/discovery"
 	"github.com/prometheus/prometheus/model/labels"
 	writev2 "github.com/prometheus/prometheus/prompb/io/prometheus/write/v2"
 
@@ -209,8 +211,20 @@ func TestE2EFullChain(t *testing.T) {
 
 	// Scraped samples arrive with target labels merged and HonorTimestamps
 	// semantics (ts = scrape start).
-	waitFor(t, "foo_metric{a=b} sample", func() bool {
-		return len(findSamples(recv.allSamples(t), "foo_metric", address)) > 0
+	// Both series are flushed in separate batches (Batch.Samples: 1); a
+	// dropped batch is re-delivered by the next scrape, so wait for the
+	// exact pair the assertion checks instead of any foo_metric sample.
+	waitFor(t, "foo_metric{a=b,a=c} samples", func() bool {
+		sawB, sawC := false, false
+		for _, s := range findSamples(recv.allSamples(t), "foo_metric", address) {
+			switch s.labels.Get("a") {
+			case "b":
+				sawB = true
+			case "c":
+				sawC = true
+			}
+		}
+		return sawB && sawC
 	})
 	{
 		got := findSamples(recv.allSamples(t), "foo_metric", address)
@@ -386,8 +400,15 @@ func TestE2EZstdScrape(t *testing.T) {
 	pool.Sync([]*discovery.Target{tgt})
 
 	// The zstd frame is decoded and its samples forwarded.
+	// Wait for the exact series the assertion checks: a dropped batch for
+	// a="b" is re-delivered by the next scrape of the static body.
 	waitFor(t, "foo_metric{a=b} sample via zstd", func() bool {
-		return len(findSamples(recv.allSamples(t), "foo_metric", address)) > 0
+		for _, s := range findSamples(recv.allSamples(t), "foo_metric", address) {
+			if s.labels.Get("a") == "b" {
+				return true
+			}
+		}
+		return false
 	})
 	{
 		got := findSamples(recv.allSamples(t), "foo_metric", address)
@@ -512,6 +533,113 @@ func TestE2EZstdNotEnabled(t *testing.T) {
 	// ...and the zstd frame never reaches the parser (no foo samples).
 	if got := findSamples(recv.allSamples(t), "foo_metric", address); len(got) > 0 {
 		t.Fatalf("foo_metric samples = %d, want 0 (zstd must not reach the parser)", len(got))
+	}
+
+	pool.Stop(false)
+	sd.Close(context.Background())
+}
+
+// TestE2EClockJobLabelMachinery proves that clock_check's label
+// configuration (labels / relabel_configs) executes through the ordinary
+// scrape machinery on the injected promwriter-clock job: static labels
+// merge during discovery, VM target relabeling applies, external labels
+// are added by the sink, and the endpoint's explicit timestamp survives
+// (honor_timestamps).
+func TestE2EClockJobLabelMachinery(t *testing.T) {
+	const devTS = int64(1796195545000)
+	exp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/-/clock" {
+			http.NotFound(w, r)
+			return
+		}
+		io.WriteString(w, "e2e_dev 12.5 "+strconv.FormatInt(devTS, 10)+"\n")
+	}))
+	t.Cleanup(exp.Close)
+	recv := newRecvRW2(t)
+
+	cfg, err := config.LoadBytes([]byte(`
+global:
+  external_labels:
+    env: e2e
+remote_write:
+  url: ` + recv.srv.URL + `
+  clock_check:
+    interval: 100ms
+    labels:
+      dc: dc-01
+      cluster: main
+    relabel_configs:
+      - source_labels: [dc]
+        regex: dc-01
+        target_label: site
+        replacement: site-a
+        action: replace
+`))
+	if err != nil {
+		t.Fatalf("LoadBytes: %v", err)
+	}
+	// Fast flushing for the test; the clock monitor stays nil (ungated).
+	cfg.RemoteWrite.Batch = config.BatchConfig{
+		Samples:       1,
+		Bytes:         4 << 20,
+		FlushInterval: model.Duration(50 * time.Millisecond),
+	}
+
+	address := strings.TrimPrefix(exp.URL, "http://")
+	if err := cfg.InjectClockJob(address); err != nil {
+		t.Fatalf("InjectClockJob: %v", err)
+	}
+	sc := cfg.ScrapeConfigs[0]
+	if sc.JobName != config.ClockJobName {
+		t.Fatalf("job_name = %q, want the injected clock job", sc.JobName)
+	}
+
+	reg := prometheus.NewRegistry()
+	metrics := observation.New(reg)
+	sd, err := sender.New(cfg.RemoteWrite, nil, metrics, slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sk := sink.NewSink(sd, cfg.Global.ExternalLabels, metrics, slog.Default())
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	pool, err := NewPool(ctx, sc, sk, metrics, slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	static, ok := sc.ServiceDiscoveryConfigs[0].(promdiscovery.StaticConfig)
+	if !ok || len(static) != 1 {
+		t.Fatalf("injected discovery = %T, want one static group", sc.ServiceDiscoveryConfigs[0])
+	}
+	targets := discovery.BuildTargets(sc, static, slog.Default())
+	if len(targets) != 1 {
+		t.Fatalf("targets = %d, want 1", len(targets))
+	}
+	pool.Sync(targets)
+
+	waitFor(t, "e2e_dev series with clock_check labels", func() bool {
+		for _, s := range recv.allSamples(t) {
+			if s.labels.Get(labels.MetricName) == "e2e_dev" &&
+				s.labels.Get("dc") == "dc-01" &&
+				s.labels.Get("cluster") == "main" &&
+				s.labels.Get("site") == "site-a" &&
+				s.labels.Get("env") == "e2e" &&
+				s.labels.Get("job") == config.ClockJobName &&
+				s.labels.Get("instance") == address {
+				return true
+			}
+		}
+		return false
+	})
+	for _, s := range findSamples(recv.allSamples(t), "e2e_dev", address) {
+		if s.value != 12.5 {
+			t.Errorf("e2e_dev value = %v, want 12.5", s.value)
+		}
+		if s.ts != devTS {
+			t.Errorf("e2e_dev ts = %d, want %d (endpoint timestamp must survive honor_timestamps)", s.ts, devTS)
+		}
 	}
 
 	pool.Stop(false)

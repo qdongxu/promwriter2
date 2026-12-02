@@ -51,7 +51,7 @@ promwriter 是一个基于 Prometheus Remote Write 2.0 协议的指标转发器�
 
 ### 可观测性
 
-- 自监控指标默认随业务数据推送至远端，包括丢弃原因、队列水位、熔断状态、flush 耗时等，排障无需访问运行主机。时钟偏差指标（`promwriter_clock_deviation_seconds`，绝对值）由内置 `promwriter-clock` 抓取作业经独立旁路推送，在时钟门控关闭期间仍以服务端时间戳持续上报，不受本地时钟跳变影响，可直接用于门控与探测失联告警。
+- 自监控指标默认随业务数据推送至远端，包括丢弃原因、队列水位、熔断状态、flush 耗时等，排障无需访问运行主机。时钟偏差指标（`promwriter_clock_deviation_seconds`，绝对值）由内置 `promwriter-clock` 抓取作业经独立旁路推送，在时钟门控关闭期间仍以服务端时间戳持续上报，不受本地时钟跳变影响，可直接用于门控与探测失联告警。该序列的标签可经 `clock_check` 下的 `labels` / `relabel_configs` / `metric_relabel_configs` 配置，语法与语义同普通抓取作业；`external_labels` 照常生效。
 
 ## 快速开始
 
