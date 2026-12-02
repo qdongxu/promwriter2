@@ -71,21 +71,26 @@ type ClockMonitor struct {
 }
 
 // NewClockMonitor creates the monitor; Run starts the probing goroutine,
-// Stop shuts it down. The monitor resolves the receiver auth on its own
-// (credential files are read once per pipeline build, mirroring sender.New
-// and NewClockLane). A nil result from the caller (clock check disabled)
-// is supported by the nil-tolerant allowed method.
-func NewClockMonitor(cfg *config.RemoteWriteConfig, logger *slog.Logger) (*ClockMonitor, error) {
-	headers, err := receiverHeaders(cfg)
+// Stop shuts it down. rw supplies the probe endpoint and auth of the
+// probed destination (the multi-destination design probes all entries
+// round-robin; until that lands the monitor probes entry 0); clk supplies
+// the gate parameters from the top-level clock_check section and must be
+// non-nil with defaults applied (Load guarantees this). The monitor
+// resolves the receiver auth on its own (credential files are read once
+// per pipeline build, mirroring sender.New and NewClockLane). A nil
+// result from the caller (clock check disabled) is supported by the
+// nil-tolerant allowed method.
+func NewClockMonitor(rw *config.RemoteWriteConfig, clk *config.ClockCheckConfig, logger *slog.Logger) (*ClockMonitor, error) {
+	headers, err := receiverHeaders(rw)
 	if err != nil {
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &ClockMonitor{
-		url:       cfg.URL,
+		url:       rw.URL,
 		headers:   headers,
-		threshold: time.Duration(cfg.Clock.Threshold),
-		interval:  time.Duration(cfg.Clock.Interval),
+		threshold: time.Duration(clk.Threshold),
+		interval:  time.Duration(clk.Interval),
 		probeClient: &http.Client{
 			Transport: &http.Transport{
 				MaxIdleConns:        2,

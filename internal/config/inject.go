@@ -34,7 +34,7 @@ const ClockMetricsPath = "/-/clock"
 // match ordinary scrape jobs exactly. The job_name remains reserved: the
 // customization entry is clock_check, never scrape_configs.
 func (c *Config) InjectClockJob(listen string) error {
-	if c.RemoteWrite == nil || c.RemoteWrite.Clock == nil || !c.RemoteWrite.Clock.IsEnabled() {
+	if c.ClockCheck == nil || !c.ClockCheck.IsEnabled() {
 		return nil
 	}
 	for _, sc := range c.ScrapeConfigs {
@@ -43,7 +43,7 @@ func (c *Config) InjectClockJob(listen string) error {
 		}
 	}
 
-	interval := c.RemoteWrite.Clock.Interval
+	interval := c.ClockCheck.Interval
 	if interval <= 0 {
 		// Defensive: configs from Load are finalized and never reach here.
 		interval = defaultClockInterval
@@ -66,7 +66,7 @@ func (c *Config) InjectClockJob(listen string) error {
 	// static group labels merge in discovery, ParsedRelabelConfigs drives
 	// target relabeling, ParsedMetricRelabelConfigs drives sample
 	// relabeling, and external labels are applied by the clock sink.
-	clk := c.RemoteWrite.Clock
+	clk := c.ClockCheck
 	static := model.LabelSet{}
 	for k, v := range clk.Labels {
 		static[model.LabelName(k)] = model.LabelValue(v)

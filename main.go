@@ -162,6 +162,7 @@ func run(configFile, httpListen string, logger *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("initial load: %w", err)
 	}
+	logConfigWarnings(cfg, logger)
 	if err := cfg.InjectClockJob(httpListen); err != nil {
 		return fmt.Errorf("initial load: %w", err)
 	}
@@ -184,8 +185,9 @@ func run(configFile, httpListen string, logger *slog.Logger) error {
 	close(ready)
 	logger.Info("pipeline started",
 		"scrape_jobs", len(rt.cfg.ScrapeConfigs),
-		"remote_write", rt.cfg.RemoteWrite.URL,
-		"shards", rt.cfg.RemoteWrite.Shards)
+		"destinations", len(rt.cfg.RemoteWrite),
+		"remote_write", rt.cfg.RemoteWrite[0].URL,
+		"shards", rt.cfg.RemoteWrite[0].Shards)
 
 	// ---- 事件循环 ----
 	for {
@@ -213,7 +215,14 @@ func run(configFile, httpListen string, logger *slog.Logger) error {
 		case <-sigterm:
 			logger.Info("shutting down")
 			rt.mu.Lock()
-			flushWindow := time.Duration(rt.cfg.RemoteWrite.FlushOnShutdown)
+			// 停机冲刷窗口取各条目的最大值：窗口最长的目的地决定
+			// 全部目的地的等待上限（并行冲刷，见设计文档 8.1）。
+			flushWindow := time.Duration(0)
+			for _, rw := range rt.cfg.RemoteWrite {
+				if d := time.Duration(rw.FlushOnShutdown); d > flushWindow {
+					flushWindow = d
+				}
+			}
 			rt.mu.Unlock()
 			if flushWindow <= 0 {
 				flushWindow = gracefulFlushDefault
@@ -244,6 +253,7 @@ func reload(rt **pipeline, dm *discovery.Manager, configFile, httpListen string,
 	if err != nil {
 		return fmt.Errorf("config invalid, keeping current pipeline: %w", err)
 	}
+	logConfigWarnings(newCfg, logger)
 	if err := newCfg.InjectClockJob(httpListen); err != nil {
 		return fmt.Errorf("config invalid, keeping current pipeline: %w", err)
 	}
@@ -274,6 +284,14 @@ func reload(rt **pipeline, dm *discovery.Manager, configFile, httpListen string,
 	return nil
 }
 
+// logConfigWarnings 输出加载期非致命诊断（旧单映射格式的 deprecation
+// 警告等），启动与 reload 各输出一次。
+func logConfigWarnings(cfg *config.Config, logger *slog.Logger) {
+	for _, w := range cfg.Warnings {
+		logger.Warn(w)
+	}
+}
+
 // buildPipeline 装配一版管线：sender → sink → pools + discovery 消费者。
 // 调用方负责先 dm.ApplyConfig(cfg)。每版管线有独立 ctx（parent 的子 ctx）。
 // clockSrc 持有本版管线的时钟监视器（/-/clock 端点读取）。
@@ -283,15 +301,26 @@ func buildPipeline(cfg *config.Config, dm *discovery.Manager, parent context.Con
 	// 时钟旁路：内部 promwriter-clock job 专用出口，绕过队列与门控。
 	// clock check 关闭时三者均为 nil（InjectClockJob 未注入该 job，
 	// 旁路分支不会触发）。
+	//
+	// 阶段 1 过渡：sender 与时钟探测仅使用序号 0 条目（多目的地扇出
+	// 在后续提交接入；clock_check 已为全局顶层键）。
+	if len(cfg.RemoteWrite) == 0 {
+		cancel()
+		return nil, fmt.Errorf("sender: remote_write needs at least one entry")
+	}
+	if len(cfg.RemoteWrite) > 1 {
+		logger.Warn("multi-destination remote_write parsed; egress fanout not wired yet, forwarding to the first entry only",
+			"destinations", len(cfg.RemoteWrite), "active", cfg.RemoteWrite[0].Name)
+	}
 	var clockMon *sender.ClockMonitor
 	var clockSink *sink.Sink
-	if cfg.RemoteWrite.Clock != nil && cfg.RemoteWrite.Clock.IsEnabled() {
-		mon, merr := sender.NewClockMonitor(cfg.RemoteWrite, logger)
+	if cfg.ClockCheck != nil && cfg.ClockCheck.IsEnabled() {
+		mon, merr := sender.NewClockMonitor(cfg.RemoteWrite[0], cfg.ClockCheck, logger)
 		if merr != nil {
 			cancel()
 			return nil, fmt.Errorf("clock monitor: %w", merr)
 		}
-		lane, lerr := sender.NewClockLane(cfg.RemoteWrite, metrics, logger)
+		lane, lerr := sender.NewClockLane(cfg.RemoteWrite[0], metrics, logger)
 		if lerr != nil {
 			cancel()
 			return nil, fmt.Errorf("clock lane: %w", lerr)
@@ -300,7 +329,7 @@ func buildPipeline(cfg *config.Config, dm *discovery.Manager, parent context.Con
 		clockSink = sink.NewSink(lane, cfg.Global.ExternalLabels, metrics, logger)
 	}
 
-	sd, err := sender.New(cfg.RemoteWrite, clockMon, metrics, logger)
+	sd, err := sender.New(cfg.RemoteWrite[0], clockMon, metrics, logger)
 	if err != nil {
 		cancel()
 		return nil, fmt.Errorf("sender: %w", err)

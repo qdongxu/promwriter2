@@ -12,9 +12,20 @@ import (
 
 // Config is the top-level promwriter configuration.
 type Config struct {
-	Global       GlobalConfig    `yaml:"global,omitempty"`
-	ScrapeConfigs []*ScrapeConfig `yaml:"scrape_configs,omitempty"`
-	RemoteWrite  *RemoteWriteConfig `yaml:"remote_write,omitempty"`
+	Global        GlobalConfig         `yaml:"global,omitempty"`
+	ScrapeConfigs []*ScrapeConfig      `yaml:"scrape_configs,omitempty"`
+	RemoteWrite   []*RemoteWriteConfig `yaml:"remote_write,omitempty"`
+
+	// ClockCheck is the global receiver clock check (top-level key,
+	// sibling of remote_write): one gate shared by all destinations.
+	// Load materializes it (nil means absent-and-enabled) and applies its
+	// defaults, so a finalized Config always carries a non-nil section.
+	ClockCheck *ClockCheckConfig `yaml:"clock_check,omitempty"`
+
+	// Warnings collects non-fatal load-time diagnostics (e.g. use of the
+	// deprecated single-mapping remote_write format) for the caller to
+	// log at startup and reload.
+	Warnings []string `yaml:"-"`
 }
 
 // GlobalConfig mirrors the subset of the Prometheus global section that

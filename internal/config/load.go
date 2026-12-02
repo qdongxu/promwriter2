@@ -25,21 +25,28 @@ func Load(filename string) (*Config, error) {
 
 // LoadBytes parses and validates configuration from raw YAML.
 //
-// scrape_configs entries and the remote_write section need "node surgery":
-// the VictoriaMetrics relabel extensions (relabel_configs /
-// metric_relabel_configs, including clock_check's) are not valid fields of
-// the corresponding strict decoders, so each node is first parsed into an
-// ordered generic map; the VM keys are split off; the remainder is
-// re-serialized and strictly decoded by the reference decoder (keeping all
-// of its defaults and validation), while the split-off keys are decoded by
-// the VictoriaMetrics decoder. The embedded Prometheus
-// ScrapeConfig.RelabelConfigs is therefore always nil, and target/metric
-// relabeling is performed exclusively by the VM engine.
+// scrape_configs entries and the top-level clock_check section need "node
+// surgery": the VictoriaMetrics relabel extensions (relabel_configs /
+// metric_relabel_configs) are not valid fields of the corresponding strict
+// decoders, so each node is first parsed into an ordered generic map; the
+// VM keys are split off; the remainder is re-serialized and strictly
+// decoded by the reference decoder (keeping all of its defaults and
+// validation), while the split-off keys are decoded by the VictoriaMetrics
+// decoder. The embedded Prometheus ScrapeConfig.RelabelConfigs is
+// therefore always nil, and target/metric relabeling is performed
+// exclusively by the VM engine.
+//
+// remote_write accepts the list format (one entry per destination; the
+// Prometheus upstream form) and the deprecated single-mapping form. The
+// legacy form is converted to a single entry named "default", and its
+// nested clock_check is lifted to the top-level key; use of the legacy
+// form is reported through Config.Warnings.
 func LoadBytes(data []byte) (*Config, error) {
 	var raw struct {
 		Global        *GlobalConfig     `yaml:"global,omitempty"`
 		ScrapeConfigs []goyaml.MapSlice `yaml:"scrape_configs,omitempty"`
-		RemoteWrite   goyaml.MapSlice   `yaml:"remote_write,omitempty"`
+		RemoteWrite   interface{}       `yaml:"remote_write,omitempty"`
+		ClockCheck    goyaml.MapSlice   `yaml:"clock_check,omitempty"`
 	}
 	if err := goyaml.UnmarshalStrict(data, &raw); err != nil {
 		return nil, fmt.Errorf("parsing YAML: %w", err)
@@ -49,12 +56,45 @@ func LoadBytes(data []byte) (*Config, error) {
 	if raw.Global != nil {
 		cfg.Global = *raw.Global
 	}
-	if raw.RemoteWrite != nil {
-		rw, err := decodeRemoteWrite(raw.RemoteWrite)
+
+	switch rw := raw.RemoteWrite.(type) {
+	case nil:
+		// Absent or null; finalize enforces presence.
+	case map[interface{}]interface{}:
+		// Deprecated single-mapping form: one entry, nested clock_check
+		// lifted to the top level.
+		entry, clockRaw, clockPresent, err := decodeRemoteWriteMap(rw)
 		if err != nil {
 			return nil, fmt.Errorf("remote_write: %w", err)
 		}
-		cfg.RemoteWrite = rw
+		if clockPresent {
+			if raw.ClockCheck != nil {
+				return nil, fmt.Errorf("clock_check: cannot appear both at the top level and inside the deprecated single-mapping remote_write section")
+			}
+			clk, err := decodeClockCheck(clockRaw)
+			if err != nil {
+				return nil, fmt.Errorf("clock_check: %w", err)
+			}
+			cfg.ClockCheck = clk
+		}
+		cfg.RemoteWrite = []*RemoteWriteConfig{entry}
+		cfg.Warnings = append(cfg.Warnings, "remote_write: the single-mapping format is deprecated; use the list format (one entry per destination)")
+	case []interface{}:
+		entries, err := decodeRemoteWriteList(rw)
+		if err != nil {
+			return nil, fmt.Errorf("remote_write: %w", err)
+		}
+		cfg.RemoteWrite = entries
+	default:
+		return nil, fmt.Errorf("remote_write: must be a list of destination mappings or a single mapping")
+	}
+
+	if raw.ClockCheck != nil {
+		clk, err := decodeClockCheck(raw.ClockCheck)
+		if err != nil {
+			return nil, fmt.Errorf("clock_check: %w", err)
+		}
+		cfg.ClockCheck = clk
 	}
 
 	for _, ms := range raw.ScrapeConfigs {
@@ -71,72 +111,92 @@ func LoadBytes(data []byte) (*Config, error) {
 	return cfg, nil
 }
 
-// decodeRemoteWrite performs the node surgery on the remote_write section:
-// clock_check is split off (its VM relabel keys need the VictoriaMetrics
-// decoder), the remainder is strictly decoded into RemoteWriteConfig.
-func decodeRemoteWrite(ms goyaml.MapSlice) (*RemoteWriteConfig, error) {
-	var clockRaw interface{}
-	clockPresent := false
-	pruned := goyaml.MapSlice{}
-	for _, item := range ms {
-		key, _ := item.Key.(string)
-		if key == "clock_check" {
-			clockRaw = item.Value
-			clockPresent = true
-			continue
-		}
-		pruned = append(pruned, item)
-	}
+// decodeRemoteWriteMap decodes the deprecated single-mapping remote_write
+// form. A nested clock_check is split off (the key moved to the top level)
+// and returned with its presence flag for lifting; the entry defaults its
+// name to "default".
+func decodeRemoteWriteMap(m map[interface{}]interface{}) (*RemoteWriteConfig, interface{}, bool, error) {
+	clockRaw, clockPresent := m["clock_check"]
+	delete(m, "clock_check")
 
-	rwBytes, err := goyaml.Marshal(pruned)
+	rwBytes, err := goyaml.Marshal(m)
 	if err != nil {
-		return nil, fmt.Errorf("re-serializing remote_write: %w", err)
+		return nil, nil, false, fmt.Errorf("re-serializing remote_write: %w", err)
 	}
 	rw := &RemoteWriteConfig{}
 	if err := goyaml.UnmarshalStrict(rwBytes, rw); err != nil {
-		return nil, fmt.Errorf("decoding remote_write: %w", err)
+		return nil, nil, false, fmt.Errorf("decoding remote_write: %w", err)
 	}
-	rw.Clock, err = decodeClockCheck(clockRaw, clockPresent)
-	if err != nil {
-		return nil, fmt.Errorf("clock_check: %w", err)
+	if rw.Name == "" {
+		rw.Name = "default"
 	}
-	return rw, nil
+	return rw, clockRaw, clockPresent, nil
 }
 
-// decodeClockCheck performs the node surgery on the clock_check section.
-// The VM relabel keys (relabel_configs / metric_relabel_configs) are split
-// off and decoded by the same decodeVMRelabels path as ordinary scrape
-// jobs, so clock_check relabel rules accept exactly the same syntax and
-// carry exactly the same semantics. A present-but-null section yields the
-// zero config (all defaults); an absent section yields nil.
-func decodeClockCheck(raw interface{}, present bool) (*ClockCheckConfig, error) {
-	if !present {
+// decodeRemoteWriteList decodes the list-form remote_write entries. Each
+// entry is a plain mapping decoded strictly into RemoteWriteConfig; a
+// clock_check key inside an entry is rejected because the key moved to
+// the top level.
+func decodeRemoteWriteList(items []interface{}) ([]*RemoteWriteConfig, error) {
+	entries := make([]*RemoteWriteConfig, 0, len(items))
+	for i, item := range items {
+		m, ok := item.(map[interface{}]interface{})
+		if !ok {
+			return nil, fmt.Errorf("entry %d: must be a mapping", i)
+		}
+		if _, present := m["clock_check"]; present {
+			return nil, fmt.Errorf("entry %d: clock_check is a top-level key, not a remote_write entry field", i)
+		}
+		rwBytes, err := goyaml.Marshal(m)
+		if err != nil {
+			return nil, fmt.Errorf("entry %d: re-serializing remote_write: %w", i, err)
+		}
+		rw := &RemoteWriteConfig{}
+		if err := goyaml.UnmarshalStrict(rwBytes, rw); err != nil {
+			return nil, fmt.Errorf("entry %d: decoding remote_write: %w", i, err)
+		}
+		entries = append(entries, rw)
+	}
+	return entries, nil
+}
+
+// decodeClockCheck performs the node surgery on a clock_check section.
+// The section arrives as goyaml.MapSlice (top-level key) or
+// map[interface{}]interface{} (lifted from the legacy nested remote_write
+// mapping); both are normalized to the plain map form. The VM relabel keys
+// (relabel_configs / metric_relabel_configs) are split off and decoded by
+// the same decodeVMRelabels path as ordinary scrape jobs, so clock_check
+// relabel rules accept exactly the same syntax and carry exactly the same
+// semantics. A nil raw value (absent or explicit null) yields nil; the
+// caller materializes the default section.
+func decodeClockCheck(raw interface{}) (*ClockCheckConfig, error) {
+	if raw == nil {
 		return nil, nil
 	}
-	ms, ok := raw.(goyaml.MapSlice)
-	if !ok {
-		if raw == nil {
-			return &ClockCheckConfig{}, nil
+	var m map[interface{}]interface{}
+	switch x := raw.(type) {
+	case map[interface{}]interface{}:
+		m = x
+	case goyaml.MapSlice:
+		m = make(map[interface{}]interface{}, len(x))
+		for _, item := range x {
+			m[item.Key] = item.Value
 		}
+	default:
 		return nil, fmt.Errorf("must be a map")
 	}
 
 	var relabelRaw, metricRelabelRaw interface{}
-	pruned := goyaml.MapSlice{}
-	for _, item := range ms {
-		key, _ := item.Key.(string)
-		switch key {
-		case "relabel_configs":
-			relabelRaw = item.Value
-			continue
-		case "metric_relabel_configs":
-			metricRelabelRaw = item.Value
-			continue
-		}
-		pruned = append(pruned, item)
+	if v, present := m["relabel_configs"]; present {
+		relabelRaw = v
+		delete(m, "relabel_configs")
+	}
+	if v, present := m["metric_relabel_configs"]; present {
+		metricRelabelRaw = v
+		delete(m, "metric_relabel_configs")
 	}
 
-	clkBytes, err := goyaml.Marshal(pruned)
+	clkBytes, err := goyaml.Marshal(m)
 	if err != nil {
 		return nil, fmt.Errorf("re-serializing clock_check: %w", err)
 	}
@@ -335,10 +395,36 @@ func (c *Config) finalize() error {
 	if c.RemoteWrite == nil {
 		return fmt.Errorf("remote_write: section is required (promwriter forwards everything it scrapes)")
 	}
-	c.RemoteWrite.applyDefaults()
-	if err := c.RemoteWrite.validate(); err != nil {
-		return fmt.Errorf("remote_write: %w", err)
+	if len(c.RemoteWrite) == 0 {
+		return fmt.Errorf("remote_write: at least one entry is required")
 	}
+	names := map[string]struct{}{}
+	urls := map[string]struct{}{}
+	for i, rw := range c.RemoteWrite {
+		rw.applyDefaults()
+		if rw.Name == "" {
+			rw.Name = fmt.Sprintf("rw-%d", i)
+		}
+		if err := rw.validate(); err != nil {
+			return fmt.Errorf("remote_write[%d] %q: %w", i, rw.Name, err)
+		}
+		if _, dup := names[rw.Name]; dup {
+			return fmt.Errorf("remote_write: duplicate name %q", rw.Name)
+		}
+		names[rw.Name] = struct{}{}
+		if _, dup := urls[rw.URL]; dup {
+			return fmt.Errorf("remote_write: duplicate url %q", rw.URL)
+		}
+		urls[rw.URL] = struct{}{}
+	}
+
+	// Materialize the clock_check section so downstream consumers
+	// (InjectClockJob, the clock monitor) always see a finalized non-nil
+	// section; an absent section means enabled (see IsEnabled).
+	if c.ClockCheck == nil {
+		c.ClockCheck = &ClockCheckConfig{}
+	}
+	c.ClockCheck.applyDefaults()
 	return nil
 }
 

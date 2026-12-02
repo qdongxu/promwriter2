@@ -20,9 +20,17 @@ var reservedHeaders = map[string]struct{}{
 	"user-agent":                       {},
 }
 
-// RemoteWriteConfig configures the single Remote Write 2.0 destination.
-// promwriter is RW2-only: there is no downgrade path to Remote Write 1.x.
+// RemoteWriteConfig configures one Remote Write 2.0 destination entry of
+// the remote_write list. promwriter is RW2-only: there is no downgrade
+// path to Remote Write 1.x. Every field applies per destination; the
+// entries are symmetric (no primary/secondary roles).
 type RemoteWriteConfig struct {
+	// Name identifies the destination in the destination label of the
+	// sender metrics, in logs, and in validation errors. The loader fills
+	// rw-<index> for list entries without a name and "default" for the
+	// legacy single-mapping form.
+	Name string `yaml:"name,omitempty"`
+
 	// URL of the remote write receiver endpoint (e.g. http://prom:9090/api/v1/write).
 	URL     string            `yaml:"url"`
 	Headers map[string]string `yaml:"headers,omitempty"`
@@ -55,10 +63,6 @@ type RemoteWriteConfig struct {
 
 	// FlushOnShutdown bounds the final flush when shutting down. Default 15s.
 	FlushOnShutdown model.Duration `yaml:"flush_on_shutdown,omitempty"`
-
-	// ClockCheck gates remote write on the local clock matching the
-	// receiver's clock (see ClockCheckConfig). Default enabled.
-	Clock *ClockCheckConfig `yaml:"clock_check,omitempty"`
 }
 
 // defaultClockThreshold and defaultClockInterval are the clock_check
@@ -68,17 +72,20 @@ const (
 	defaultClockInterval  = model.Duration(30 * time.Second)
 )
 
-// ClockCheckConfig configures the receiver clock check. A machine restored
-// from a VM snapshot boots with a wrong clock and calibrates it only after
-// NTP settles; samples carrying such timestamps are rejected or misplaced
-// by the receiver. promwriter probes the receiver's wall clock and, while
-// the local clock differs by more than Threshold, drops all scraped data
-// instead of delivering it (metrics are a renewable resource: stable
-// reporting beats data retention). The measured deviation is reported as
+// ClockCheckConfig configures the global receiver clock check. It is a
+// top-level configuration key (sibling of remote_write): one gate shared
+// by all destinations, probing them round-robin (see docs/remote-write-ha.md
+// section 7). A machine restored from a VM snapshot boots with a wrong
+// clock and calibrates it only after NTP settles; samples carrying such
+// timestamps are rejected or misplaced by the receiver. promwriter probes
+// the receivers' wall clocks and, while the local clock differs by more
+// than Threshold, drops all scraped data instead of delivering it
+// (metrics are a renewable resource: stable reporting beats data
+// retention). The measured deviation is reported as
 // promwriter_clock_deviation_seconds (absolute value) on the local /-/clock
 // endpoint, scraped by the internally injected promwriter-clock job and
-// delivered through a dedicated ungated egress lane with the receiver's
-// timestamp, so it stays observable while the gate is closed.
+// delivered through per-destination ungated egress lanes carrying the
+// receiver's timestamp, so it stays observable while the gate is closed.
 type ClockCheckConfig struct {
 	// Enabled controls the check. A nil value (absent clock_check section
 	// or absent enabled key) means enabled; false disables it.
@@ -131,6 +138,14 @@ type QueueConfig struct {
 	// confirms a failing remote (fail fast) or the producer gives up
 	// (scrape timeout/shutdown). Default 50000 (per shard).
 	MaxPendingSamples int `yaml:"max_pending_samples,omitempty"`
+	// MaxWait bounds how long a producer waits for queue space on a
+	// congested-but-healthy destination (fanout phase two): beyond it the
+	// series is dropped for that destination as queue_full (fail fast),
+	// leaving the other destinations unaffected. It bounds time the same
+	// way MaxPendingSamples bounds memory. Default 1s; the historical
+	// single-destination wait (up to the scrape timeout) is restored by
+	// raising it above scrape_timeout.
+	MaxWait model.Duration `yaml:"max_wait,omitempty"`
 }
 
 // BatchConfig controls batch flushing.
@@ -201,14 +216,20 @@ func (c *RemoteWriteConfig) applyDefaults() {
 	if c.FlushOnShutdown <= 0 {
 		c.FlushOnShutdown = model.Duration(15 * time.Second)
 	}
-	if c.Clock == nil {
-		c.Clock = &ClockCheckConfig{}
+	if c.Queue.MaxWait <= 0 {
+		c.Queue.MaxWait = model.Duration(time.Second)
 	}
-	if c.Clock.Threshold <= 0 {
-		c.Clock.Threshold = defaultClockThreshold
+}
+
+// applyDefaults fills the clock_check defaults. Load calls it on the
+// finalized top-level section (materialized when absent); InjectClockJob
+// assumes Interval is positive afterwards.
+func (c *ClockCheckConfig) applyDefaults() {
+	if c.Threshold <= 0 {
+		c.Threshold = defaultClockThreshold
 	}
-	if c.Clock.Interval <= 0 {
-		c.Clock.Interval = defaultClockInterval
+	if c.Interval <= 0 {
+		c.Interval = defaultClockInterval
 	}
 }
 
@@ -259,6 +280,9 @@ func (c *RemoteWriteConfig) validate() error {
 	}
 	if c.Queue.MaxPendingSamples < 256 {
 		return fmt.Errorf("remote_write.queue.max_pending_samples must be at least 256")
+	}
+	if c.Queue.MaxWait <= 0 {
+		return fmt.Errorf("remote_write.queue.max_wait must be positive")
 	}
 	if c.Retry.Attempts < 1 {
 		return fmt.Errorf("remote_write.retry.attempts must be at least 1")

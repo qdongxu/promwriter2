@@ -579,7 +579,7 @@ remote_write:
 		t.Fatalf("LoadBytes: %v", err)
 	}
 	// Fast flushing for the test; the clock monitor stays nil (ungated).
-	cfg.RemoteWrite.Batch = config.BatchConfig{
+	cfg.RemoteWrite[0].Batch = config.BatchConfig{
 		Samples:       1,
 		Bytes:         4 << 20,
 		FlushInterval: model.Duration(50 * time.Millisecond),
@@ -596,7 +596,7 @@ remote_write:
 
 	reg := prometheus.NewRegistry()
 	metrics := observation.New(reg)
-	sd, err := sender.New(cfg.RemoteWrite, nil, metrics, slog.Default())
+	sd, err := sender.New(cfg.RemoteWrite[0], nil, metrics, slog.Default())
 	if err != nil {
 		t.Fatal(err)
 	}

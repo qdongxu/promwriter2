@@ -30,7 +30,7 @@ remote_write:
 	if err != nil {
 		panic(err)
 	}
-	return cfg.RemoteWrite
+	return cfg.RemoteWrite[0]
 }
 
 func TestAuthHeaderFromConfig(t *testing.T) {
@@ -117,12 +117,12 @@ func TestAuthHeaderFromConfigErrors(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			cfg.RemoteWrite.Authorization = &commoncfg.Authorization{
+			cfg.RemoteWrite[0].Authorization = &commoncfg.Authorization{
 				Type:            "Bearer",
 				Credentials:     "c",
 				CredentialsFile: "/x",
 			}
-			_, err = authHeaderFromConfig(cfg.RemoteWrite)
+			_, err = authHeaderFromConfig(cfg.RemoteWrite[0])
 			if err == nil || !strings.Contains(err.Error(), c.want) {
 				t.Fatalf("err = %v, want containing %q", err, c.want)
 			}

@@ -111,7 +111,7 @@ func TestLoadFullConfig(t *testing.T) {
 	}
 
 	// Remote write.
-	rw := cfg.RemoteWrite
+	rw := cfg.RemoteWrite[0]
 	if rw.URL != "http://prom:9090/api/v1/write" {
 		t.Errorf("rw url = %q", rw.URL)
 	}
@@ -157,7 +157,7 @@ remote_write:
 		t.Errorf("job scrape_timeout = %v", sc.ScrapeTimeout)
 	}
 
-	rw := cfg.RemoteWrite
+	rw := cfg.RemoteWrite[0]
 	if rw.Timeout != model.Duration(30*time.Second) {
 		t.Errorf("rw timeout default = %v", rw.Timeout)
 	}
@@ -380,8 +380,8 @@ func TestExampleYAMLLoads(t *testing.T) {
 	if cfg.Global.ExternalLabels.Get("monitor") != "promwriter" {
 		t.Fatalf("external labels = %s", cfg.Global.ExternalLabels)
 	}
-	if cfg.RemoteWrite.URL != "http://prometheus:9090/api/v1/write" {
-		t.Fatalf("remote_write.url = %q", cfg.RemoteWrite.URL)
+	if cfg.RemoteWrite[0].URL != "http://prometheus:9090/api/v1/write" {
+		t.Fatalf("remote_write.url = %q", cfg.RemoteWrite[0].URL)
 	}
 }
 
@@ -432,8 +432,8 @@ remote_write:
 	if err != nil {
 		t.Fatalf("LoadBytes: %v", err)
 	}
-	if cfg.RemoteWrite.BasicAuth == nil || cfg.RemoteWrite.BasicAuth.Username != "u" {
-		t.Fatalf("basic_auth = %+v", cfg.RemoteWrite.BasicAuth)
+	if cfg.RemoteWrite[0].BasicAuth == nil || cfg.RemoteWrite[0].BasicAuth.Username != "u" {
+		t.Fatalf("basic_auth = %+v", cfg.RemoteWrite[0].BasicAuth)
 	}
 
 	// authorization with type + credentials_file parses.
@@ -451,8 +451,8 @@ remote_write:
 	if err != nil {
 		t.Fatalf("LoadBytes: %v", err)
 	}
-	if cfg.RemoteWrite.Authorization.Type != "Custom" {
-		t.Fatalf("authorization.type = %q", cfg.RemoteWrite.Authorization.Type)
+	if cfg.RemoteWrite[0].Authorization.Type != "Custom" {
+		t.Fatalf("authorization.type = %q", cfg.RemoteWrite[0].Authorization.Type)
 	}
 }
 
@@ -553,7 +553,7 @@ remote_write:
 	if err != nil {
 		t.Fatalf("LoadBytes: %v", err)
 	}
-	cc := cfg.RemoteWrite.Clock
+	cc := cfg.ClockCheck
 	if cc == nil {
 		t.Fatal("clock_check must decode into a non-nil section")
 	}
@@ -579,14 +579,14 @@ remote_write:
 	if err != nil {
 		t.Fatalf("LoadBytes: %v", err)
 	}
-	if !cfg.RemoteWrite.Clock.IsEnabled() {
+	if !cfg.ClockCheck.IsEnabled() {
 		t.Error("an absent clock_check section must mean enabled")
 	}
-	if cfg.RemoteWrite.Clock.Threshold != model.Duration(5*time.Minute) {
-		t.Errorf("clock_check.threshold default = %v, want 5m", cfg.RemoteWrite.Clock.Threshold)
+	if cfg.ClockCheck.Threshold != model.Duration(5*time.Minute) {
+		t.Errorf("clock_check.threshold default = %v, want 5m", cfg.ClockCheck.Threshold)
 	}
-	if cfg.RemoteWrite.Clock.Interval != model.Duration(30*time.Second) {
-		t.Errorf("clock_check.interval default = %v, want 30s", cfg.RemoteWrite.Clock.Interval)
+	if cfg.ClockCheck.Interval != model.Duration(30*time.Second) {
+		t.Errorf("clock_check.interval default = %v, want 30s", cfg.ClockCheck.Interval)
 	}
 
 	// Section present but empty: same defaults.
@@ -602,11 +602,11 @@ remote_write:
 	if err != nil {
 		t.Fatalf("LoadBytes: %v", err)
 	}
-	if !cfg.RemoteWrite.Clock.IsEnabled() {
+	if !cfg.ClockCheck.IsEnabled() {
 		t.Error("an empty clock_check section must mean enabled")
 	}
-	if cfg.RemoteWrite.Clock.Threshold != model.Duration(5*time.Minute) {
-		t.Errorf("clock_check.threshold default = %v, want 5m", cfg.RemoteWrite.Clock.Threshold)
+	if cfg.ClockCheck.Threshold != model.Duration(5*time.Minute) {
+		t.Errorf("clock_check.threshold default = %v, want 5m", cfg.ClockCheck.Threshold)
 	}
 
 	// Explicit disable.
@@ -623,7 +623,7 @@ remote_write:
 	if err != nil {
 		t.Fatalf("LoadBytes: %v", err)
 	}
-	if cfg.RemoteWrite.Clock.IsEnabled() {
+	if cfg.ClockCheck.IsEnabled() {
 		t.Error("enabled: false must disable the clock check")
 	}
 
@@ -789,7 +789,7 @@ remote_write:
 	if err != nil {
 		t.Fatalf("LoadBytes: %v", err)
 	}
-	clk := cfg.RemoteWrite.Clock
+	clk := cfg.ClockCheck
 	if len(clk.Labels) != 2 || clk.Labels["dc"] != "dc-01" || clk.Labels["cluster"] != "main" {
 		t.Errorf("clock_check labels = %v, want dc=dc-01 and cluster=main", clk.Labels)
 	}
@@ -872,3 +872,192 @@ remote_write:
 		t.Errorf("scrape configs = %d, want 1 (no injection when disabled)", len(cfg.ScrapeConfigs))
 	}
 }
+
+func TestRemoteWriteList(t *testing.T) {
+	// List format: one entry per destination, every field independently
+	// effective, names defaulting to rw-<index>.
+	cfg, err := LoadBytes([]byte(`
+scrape_configs:
+  - job_name: j1
+    static_configs:
+      - targets: ["a:1"]
+remote_write:
+  - url: http://a:9090/api/v1/write
+    shards: 2
+    queue:
+      max_pending_samples: 1000
+      max_wait: 3s
+  - name: backup
+    url: http://b:9090/api/v1/write
+    timeout: 45s
+    batch:
+      samples: 500
+clock_check:
+  threshold: 2m
+  interval: 10s
+`))
+	if err != nil {
+		t.Fatalf("LoadBytes: %v", err)
+	}
+	if len(cfg.RemoteWrite) != 2 {
+		t.Fatalf("remote_write entries = %d, want 2", len(cfg.RemoteWrite))
+	}
+
+	first, second := cfg.RemoteWrite[0], cfg.RemoteWrite[1]
+	if first.Name != "rw-0" {
+		t.Errorf("entry 0 name = %q, want default rw-0", first.Name)
+	}
+	if first.URL != "http://a:9090/api/v1/write" || first.Shards != 2 {
+		t.Errorf("entry 0 url/shards = %q/%d", first.URL, first.Shards)
+	}
+	if first.Queue.MaxPendingSamples != 1000 {
+		t.Errorf("entry 0 max_pending_samples = %d, want 1000", first.Queue.MaxPendingSamples)
+	}
+	if first.Queue.MaxWait != model.Duration(3*time.Second) {
+		t.Errorf("entry 0 max_wait = %v, want 3s", first.Queue.MaxWait)
+	}
+	if second.Name != "backup" {
+		t.Errorf("entry 1 name = %q, want backup", second.Name)
+	}
+	if second.Timeout != model.Duration(45*time.Second) {
+		t.Errorf("entry 1 timeout = %v, want 45s", second.Timeout)
+	}
+	if second.Batch.Samples != 500 {
+		t.Errorf("entry 1 batch.samples = %d, want 500", second.Batch.Samples)
+	}
+	if second.Queue.MaxWait != model.Duration(time.Second) {
+		t.Errorf("entry 1 max_wait = %v, want the 1s default", second.Queue.MaxWait)
+	}
+	if cfg.ClockCheck == nil || cfg.ClockCheck.Threshold != model.Duration(2*time.Minute) {
+		t.Errorf("top-level clock_check.threshold = %v, want 2m", cfg.ClockCheck.Threshold)
+	}
+	if len(cfg.Warnings) != 0 {
+		t.Errorf("list format must not warn, got %v", cfg.Warnings)
+	}
+}
+
+func TestRemoteWriteMapDeprecationWarning(t *testing.T) {
+	// Deprecated single-mapping form: accepted, lifted to a one-element
+	// list with name "default", and reported through Warnings.
+	cfg, err := LoadBytes([]byte(`
+scrape_configs:
+  - job_name: j1
+    static_configs:
+      - targets: ["a:1"]
+remote_write:
+  url: http://x/api/v1/write
+`))
+	if err != nil {
+		t.Fatalf("LoadBytes: %v", err)
+	}
+	if len(cfg.RemoteWrite) != 1 {
+		t.Fatalf("remote_write entries = %d, want 1", len(cfg.RemoteWrite))
+	}
+	if cfg.RemoteWrite[0].Name != "default" {
+		t.Errorf("legacy entry name = %q, want default", cfg.RemoteWrite[0].Name)
+	}
+	if len(cfg.Warnings) == 0 || !strings.Contains(cfg.Warnings[0], "deprecated") {
+		t.Errorf("Warnings = %v, want a deprecation notice", cfg.Warnings)
+	}
+}
+
+func TestRemoteWriteClockCheckConflict(t *testing.T) {
+	// Nested (deprecated) and top-level clock_check at once: rejected.
+	_, err := LoadBytes([]byte(`
+scrape_configs:
+  - job_name: j1
+    static_configs:
+      - targets: ["a:1"]
+remote_write:
+  url: http://x/api/v1/write
+  clock_check:
+    threshold: 1m
+clock_check:
+  threshold: 2m
+`))
+	if err == nil || !strings.Contains(err.Error(), "both at the top level") {
+		t.Fatalf("err = %v, want the both-locations conflict", err)
+	}
+}
+
+func TestRemoteWriteListEntryClockCheckRejected(t *testing.T) {
+	// clock_check is a top-level key; a list entry carrying it is an error.
+	_, err := LoadBytes([]byte(`
+scrape_configs:
+  - job_name: j1
+    static_configs:
+      - targets: ["a:1"]
+remote_write:
+  - url: http://x/api/v1/write
+    clock_check:
+      threshold: 1m
+`))
+	if err == nil || !strings.Contains(err.Error(), "top-level key") {
+		t.Fatalf("err = %v, want the entry-level clock_check rejection", err)
+	}
+}
+
+func TestRemoteWriteListDuplicateNames(t *testing.T) {
+	_, err := LoadBytes([]byte(`
+scrape_configs:
+  - job_name: j1
+    static_configs:
+      - targets: ["a:1"]
+remote_write:
+  - name: dup
+    url: http://a:9090/api/v1/write
+  - name: dup
+    url: http://b:9090/api/v1/write
+`))
+	if err == nil || !strings.Contains(err.Error(), `duplicate name "dup"`) {
+		t.Fatalf("err = %v, want the duplicate name rejection", err)
+	}
+}
+
+func TestRemoteWriteListDuplicateURLs(t *testing.T) {
+	_, err := LoadBytes([]byte(`
+scrape_configs:
+  - job_name: j1
+    static_configs:
+      - targets: ["a:1"]
+remote_write:
+  - url: http://a:9090/api/v1/write
+  - name: other
+    url: http://a:9090/api/v1/write
+`))
+	if err == nil || !strings.Contains(err.Error(), "duplicate url") {
+		t.Fatalf("err = %v, want the duplicate url rejection", err)
+	}
+}
+
+func TestRemoteWriteEmptyList(t *testing.T) {
+	_, err := LoadBytes([]byte(`
+scrape_configs:
+  - job_name: j1
+    static_configs:
+      - targets: ["a:1"]
+remote_write: []
+`))
+	if err == nil || !strings.Contains(err.Error(), "at least one entry") {
+		t.Fatalf("err = %v, want the empty-list rejection", err)
+	}
+}
+
+func TestRemoteWriteListEntryInvalid(t *testing.T) {
+	// Per-entry validation is prefixed with the entry's index and name.
+	_, err := LoadBytes([]byte(`
+scrape_configs:
+  - job_name: j1
+    static_configs:
+      - targets: ["a:1"]
+remote_write:
+  - name: good
+    url: http://a:9090/api/v1/write
+  - name: bad
+    url: :not-a-url
+`))
+	if err == nil || !strings.Contains(err.Error(), `remote_write[1] "bad"`) {
+		t.Fatalf("err = %v, want the per-entry validation prefix", err)
+	}
+}
+

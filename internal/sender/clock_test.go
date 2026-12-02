@@ -75,10 +75,8 @@ func clockSrv(t *testing.T) (url string, offset *atomic.Int64, posts *[][]byte) 
 // probeAndAct (no run goroutine).
 func newMonitor(t *testing.T, url string, threshold, interval time.Duration) *ClockMonitor {
 	t.Helper()
-	cfg := rwCfg(url, func(c *config.RemoteWriteConfig) {
-		c.Clock = clockCfg(threshold, interval)
-	})
-	m, err := NewClockMonitor(cfg, testLogger())
+	cfg := rwCfg(url, nil)
+	m, err := NewClockMonitor(cfg, clockCfg(threshold, interval), testLogger())
 	if err != nil {
 		t.Fatalf("NewClockMonitor: %v", err)
 	}
@@ -324,12 +322,11 @@ func TestClockLaneSendFailureDrops(t *testing.T) {
 func TestSenderClockGate(t *testing.T) {
 	url, offset, _ := clockSrv(t)
 	cfg := rwCfg(url, func(c *config.RemoteWriteConfig) {
-		c.Clock = clockCfg(30*time.Second, 50*time.Millisecond)
 		c.Shards = 2
 	})
 	metrics := newTestMetrics()
 	offset.Store(600) // 10m skew: gated from the first probe
-	m, err := NewClockMonitor(cfg, testLogger())
+	m, err := NewClockMonitor(cfg, clockCfg(30*time.Second, 50*time.Millisecond), testLogger())
 	if err != nil {
 		t.Fatalf("NewClockMonitor: %v", err)
 	}
@@ -365,12 +362,10 @@ func TestSenderClockGate(t *testing.T) {
 // the monitor goroutine (allow is set directly).
 func newGatedShard(t *testing.T) (*shard, *ClockMonitor, *observation.Metrics) {
 	t.Helper()
-	cfg := rwCfg("http://127.0.0.1:1/api/v1/write", func(c *config.RemoteWriteConfig) {
-		c.Clock = clockCfg(time.Minute, 1*time.Second)
-	})
+	cfg := rwCfg("http://127.0.0.1:1/api/v1/write", nil)
 	metrics := newTestMetrics()
 	client := NewClient(cfg.URL, nil, time.Second, 1, 10*time.Millisecond, 50*time.Millisecond, metrics, testLogger())
-	m, err := NewClockMonitor(cfg, testLogger())
+	m, err := NewClockMonitor(cfg, clockCfg(time.Minute, 1*time.Second), testLogger())
 	if err != nil {
 		t.Fatalf("NewClockMonitor: %v", err)
 	}
@@ -418,13 +413,12 @@ func TestGatedProbeDropsWithoutSending(t *testing.T) {
 
 func TestShardRunDropsQueuedWhileGated(t *testing.T) {
 	cfg := rwCfg("http://127.0.0.1:1/api/v1/write", func(c *config.RemoteWriteConfig) {
-		c.Clock = clockCfg(time.Minute, 1*time.Second)
 		c.Batch.FlushInterval = model.Duration(40 * time.Millisecond)
 		c.Batch.FlushJitter = 0
 	})
 	metrics := newTestMetrics()
 	client := NewClient(cfg.URL, nil, time.Second, 1, 10*time.Millisecond, 50*time.Millisecond, metrics, testLogger())
-	m, err := NewClockMonitor(cfg, testLogger())
+	m, err := NewClockMonitor(cfg, clockCfg(time.Minute, 1*time.Second), testLogger())
 	if err != nil {
 		t.Fatalf("NewClockMonitor: %v", err)
 	}
@@ -455,10 +449,7 @@ func TestShardRunDropsQueuedWhileGated(t *testing.T) {
 func TestClockDisabledAllowsUnconditionally(t *testing.T) {
 	// Clock check disabled: main passes a nil monitor; the shards'
 	// gate checks short-circuit to allow.
-	cfg := rwCfg("http://127.0.0.1:1/api/v1/write", func(c *config.RemoteWriteConfig) {
-		c.Clock = clockCfg(time.Minute, 1*time.Second)
-		c.Clock.Enabled = new(bool)
-	})
+	cfg := rwCfg("http://127.0.0.1:1/api/v1/write", nil)
 	metrics := newTestMetrics()
 	s, err := New(cfg, nil, metrics, testLogger())
 	if err != nil {
