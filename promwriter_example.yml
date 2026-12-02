@@ -64,6 +64,7 @@ scrape_configs:
     # honor_timestamps: true            # false=忽略暴露侧时间戳，改用抓取时刻
     # track_timestamps_staleness: false # true=显式时间戳系列也参与 staleness 标记
     # enable_compression: true          # Accept-Encoding: gzip
+    # enable_zstd: true                 # 默认 true；enable_compression=true 时发送 "zstd, gzip;q=0.9"（q 差序）并解码 zstd 响应；显式 false 关闭
     # body_size_limit: 0                # 0=不限制；单位字节（按解压后计数）
     # sample_limit: 0                   # 单次抓取样本数上限，超限整次失败
     # label_limit: 0                    # 每系列标签数上限

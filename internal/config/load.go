@@ -66,7 +66,7 @@ func LoadBytes(data []byte) (*Config, error) {
 
 // decodeScrapeConfig performs the node surgery on one scrape_config entry.
 func decodeScrapeConfig(ms goyaml.MapSlice) (*ScrapeConfig, error) {
-	var relabelRaw, metricRelabelRaw interface{}
+	var relabelRaw, metricRelabelRaw, zstdRaw interface{}
 	pruned := goyaml.MapSlice{}
 	for _, item := range ms {
 		key, _ := item.Key.(string)
@@ -76,6 +76,11 @@ func decodeScrapeConfig(ms goyaml.MapSlice) (*ScrapeConfig, error) {
 			continue
 		case "metric_relabel_configs":
 			metricRelabelRaw = item.Value
+			continue
+		case "enable_zstd":
+			// A promwriter extension; the strict reference decoder must
+			// not see it, so it is pruned here and decoded below.
+			zstdRaw = item.Value
 			continue
 		}
 		pruned = append(pruned, item)
@@ -95,6 +100,18 @@ func decodeScrapeConfig(ms goyaml.MapSlice) (*ScrapeConfig, error) {
 	// reference decoder never sees VM rules.
 	sc.ScrapeConfig.RelabelConfigs = nil
 	sc.ScrapeConfig.MetricRelabelConfigs = nil
+
+	// enable_zstd is a plain boolean promwriter extension, defaulting to
+	// true; an explicit false is the only opt-out.
+	if zstdRaw != nil {
+		b, ok := zstdRaw.(bool)
+		if !ok {
+			return nil, fmt.Errorf("decoding scrape config: enable_zstd must be a boolean")
+		}
+		sc.EnableZstd = b
+	} else {
+		sc.EnableZstd = true
+	}
 
 	// Decode the VM relabel rules with the VM decoder.
 	sc.RelabelConfigs, err = decodeVMRelabels(relabelRaw)

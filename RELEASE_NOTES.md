@@ -6,6 +6,7 @@ promwriter 从上游 Prometheus exporter 抓取指标，经标签重写后用 Re
 
 - 兼容 Prometheus 的 scrape 配置语法，支持其全部服务发现机制（static、kubernetes、consul、dns 等）。
 - 抓取支持 TLS 与认证（basic_auth、bearer_token），指标解析兼容文本格式与 OpenMetrics。
+- 抓取响应压缩支持 gzip 与 zstd（enable_zstd 默认开启，按 q 差序协商），解压流式进行并按解压后字节数限额；/metrics 自身端点对声明 zstd 的抓取方提供 zstd 压缩响应。
 - 边下载边解析边转发，抓取超大目标（如 KSM 单次数十 MB）时内存不随指标量增长。
 - 每个目标带独立 jitter 打散抓取时刻，避免周期性请求洪峰。
 - 支持 VictoriaMetrics 扩展 relabel 规则（if 条件、多行正则、replace_all 等），在 target 与 metric 两层生效。

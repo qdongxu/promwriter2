@@ -146,6 +146,9 @@ remote_write:
 		t.Errorf("default scrape_interval = %v", cfg.Global.ScrapeInterval)
 	}
 	sc := cfg.ScrapeConfigs[0]
+	if !sc.EnableZstd {
+		t.Errorf("enable_zstd default = false, want true")
+	}
 	if sc.ScrapeInterval != cfg.Global.ScrapeInterval {
 		t.Errorf("job scrape_interval = %v, want global %v", sc.ScrapeInterval, cfg.Global.ScrapeInterval)
 	}
@@ -449,5 +452,87 @@ remote_write:
 	}
 	if cfg.RemoteWrite.Authorization.Type != "Custom" {
 		t.Fatalf("authorization.type = %q", cfg.RemoteWrite.Authorization.Type)
+	}
+}
+
+func TestEnableZstd(t *testing.T) {
+	cfg, err := LoadBytes([]byte(`
+scrape_configs:
+  - job_name: j1
+    static_configs:
+      - targets: ["a:1"]
+    enable_zstd: true
+remote_write:
+  url: http://x/api/v1/write
+`))
+	if err != nil {
+		t.Fatalf("LoadBytes: %v", err)
+	}
+	sc := cfg.ScrapeConfigs[0]
+	if !sc.EnableZstd {
+		t.Errorf("enable_zstd = false, want true")
+	}
+	// enable_compression keeps its reference default (true).
+	if !sc.EnableCompression {
+		t.Errorf("enable_compression default = false, want true")
+	}
+}
+
+func TestEnableZstdExplicitFalse(t *testing.T) {
+	cfg, err := LoadBytes([]byte(`
+scrape_configs:
+  - job_name: j1
+    static_configs:
+      - targets: ["a:1"]
+    enable_zstd: false
+remote_write:
+  url: http://x/api/v1/write
+`))
+	if err != nil {
+		t.Fatalf("LoadBytes: %v", err)
+	}
+	sc := cfg.ScrapeConfigs[0]
+	if sc.EnableZstd {
+		t.Errorf("enable_zstd = true, want false")
+	}
+}
+
+func TestEnableZstdWithCompressionDisabled(t *testing.T) {
+	// enable_zstd does not require enable_compression: with compression
+	// off, no Accept-Encoding preference is advertised and the zstd
+	// decode capability stays unused unless a target sends zstd anyway.
+	cfg, err := LoadBytes([]byte(`
+scrape_configs:
+  - job_name: j1
+    static_configs:
+      - targets: ["a:1"]
+    enable_compression: false
+remote_write:
+  url: http://x/api/v1/write
+`))
+	if err != nil {
+		t.Fatalf("LoadBytes: %v", err)
+	}
+	sc := cfg.ScrapeConfigs[0]
+	if !sc.EnableZstd {
+		t.Errorf("enable_zstd default = false, want true")
+	}
+	if sc.EnableCompression {
+		t.Errorf("enable_compression = true, want false")
+	}
+}
+
+func TestEnableZstdMustBeBoolean(t *testing.T) {
+	_, err := LoadBytes([]byte(`
+scrape_configs:
+  - job_name: j1
+    static_configs:
+      - targets: ["a:1"]
+    enable_zstd: "true"
+remote_write:
+  url: http://x/api/v1/write
+`))
+	if err == nil || !strings.Contains(err.Error(), "enable_zstd must be a boolean") {
+		t.Fatalf("err = %v, want enable_zstd boolean type error", err)
 	}
 }

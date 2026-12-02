@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/golang/snappy"
+	"github.com/klauspost/compress/zstd"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/common/model"
 	promconfig "github.com/prometheus/prometheus/config"
@@ -295,3 +296,224 @@ func TestE2EFullChain(t *testing.T) {
 
 // newScratch avoids reusing a builder across ToLabels calls in loops.
 func newScratch() labels.ScratchBuilder { return labels.ScratchBuilder{} }
+
+// zstdFrame encodes s with the klauspost encoder at SpeedFastest, the level
+// promhttp serves zstd responses at.
+func zstdFrame(t *testing.T, s string) []byte {
+	t.Helper()
+	enc, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedFastest))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer enc.Close()
+	return enc.EncodeAll([]byte(s), nil)
+}
+
+// TestE2EZstdScrape covers enable_zstd end to end: the exporter asserts the
+// negotiated Accept-Encoding and replies with a zstd-compressed body.
+func TestE2EZstdScrape(t *testing.T) {
+	frame := zstdFrame(t, e2eBody)
+	encCh := make(chan string, 8)
+	exp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/metrics" {
+			http.NotFound(w, r)
+			return
+		}
+		select {
+		case encCh <- r.Header.Get("Accept-Encoding"):
+		default:
+		}
+		w.Header().Set("Content-Encoding", "zstd")
+		w.Write(frame)
+	}))
+	t.Cleanup(exp.Close)
+
+	recv := newRecvRW2(t)
+
+	reg := prometheus.NewRegistry()
+	metrics := observation.New(reg)
+	rwCfg := &config.RemoteWriteConfig{
+		URL:     recv.srv.URL,
+		Timeout: model.Duration(2 * time.Second),
+		Shards:  1,
+		Queue:   config.QueueConfig{MaxPendingSamples: 256},
+		Batch: config.BatchConfig{
+			Samples:       1, // flush after every Add
+			Bytes:         4 << 20,
+			FlushInterval: model.Duration(50 * time.Millisecond),
+		},
+		Retry: config.RetryConfig{Attempts: 2, MinBackoff: model.Duration(10 * time.Millisecond), MaxBackoff: model.Duration(50 * time.Millisecond)},
+	}
+	sd, err := sender.New(rwCfg, metrics, slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sk := sink.NewSink(sd, labels.EmptyLabels(), metrics, slog.Default())
+
+	sc := &config.ScrapeConfig{
+		ScrapeConfig: promconfig.ScrapeConfig{
+			JobName:           "e2ezstd",
+			ScrapeInterval:    model.Duration(200 * time.Millisecond),
+			ScrapeTimeout:     model.Duration(150 * time.Millisecond),
+			EnableCompression: true,
+		},
+		EnableZstd: true,
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	pool, err := NewPool(ctx, sc, sk, metrics, slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	address := strings.TrimPrefix(exp.URL, "http://")
+	tgt := &discovery.Target{
+		JobName: "e2ezstd",
+		Labels: labels.FromStrings(
+			"job", "e2ezstd",
+			"instance", address,
+			"__address__", address,
+			"__scheme__", "http",
+			"__metrics_path__", "/metrics",
+			"__scrape_interval__", "200ms",
+			"__scrape_timeout__", "150ms",
+		),
+		SampleLabels: labels.FromStrings("job", "e2ezstd", "instance", address),
+		URL:          exp.URL + "/metrics",
+		Interval:     200 * time.Millisecond,
+		Timeout:      150 * time.Millisecond,
+	}
+	pool.Sync([]*discovery.Target{tgt})
+
+	// The zstd frame is decoded and its samples forwarded.
+	waitFor(t, "foo_metric{a=b} sample via zstd", func() bool {
+		return len(findSamples(recv.allSamples(t), "foo_metric", address)) > 0
+	})
+	{
+		got := findSamples(recv.allSamples(t), "foo_metric", address)
+		var valB float64
+		var sawB bool
+		for _, s := range got {
+			if s.labels.Get("a") == "b" {
+				valB, sawB = s.value, true
+			}
+		}
+		if !sawB || valB != 42 {
+			t.Fatalf("foo_metric{a=b} via zstd = %v, want 42", got)
+		}
+	}
+
+	// The exporter saw the zstd-preferring header.
+	select {
+	case got := <-encCh:
+		if got != "zstd, gzip;q=0.9" {
+			t.Errorf("Accept-Encoding = %q, want %q", got, "zstd, gzip;q=0.9")
+		}
+	default:
+		t.Fatal("exporter saw no request")
+	}
+
+	// The zstd decode path reports a healthy scrape.
+	waitFor(t, "up series", func() bool {
+		for _, s := range recv.allSamples(t) {
+			if s.labels.Get(labels.MetricName) == "up" && s.labels.Get("job") == "e2ezstd" && s.value == 1 {
+				return true
+			}
+		}
+		return false
+	})
+
+	pool.Stop(false)
+	sd.Close(context.Background())
+}
+
+// TestE2EZstdNotEnabled covers the guard: a zstd response on a job that
+// explicitly opted out (enable_zstd: false) fails the scrape (up=0)
+// instead of handing the frame to the text parser.
+func TestE2EZstdNotEnabled(t *testing.T) {
+	frame := zstdFrame(t, e2eBody)
+	exp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/metrics" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Encoding", "zstd")
+		w.Write(frame)
+	}))
+	t.Cleanup(exp.Close)
+
+	recv := newRecvRW2(t)
+
+	reg := prometheus.NewRegistry()
+	metrics := observation.New(reg)
+	rwCfg := &config.RemoteWriteConfig{
+		URL:     recv.srv.URL,
+		Timeout: model.Duration(2 * time.Second),
+		Shards:  1,
+		Queue:   config.QueueConfig{MaxPendingSamples: 256},
+		Batch: config.BatchConfig{
+			Samples:       1,
+			Bytes:         4 << 20,
+			FlushInterval: model.Duration(50 * time.Millisecond),
+		},
+		Retry: config.RetryConfig{Attempts: 2, MinBackoff: model.Duration(10 * time.Millisecond), MaxBackoff: model.Duration(50 * time.Millisecond)},
+	}
+	sd, err := sender.New(rwCfg, metrics, slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sk := sink.NewSink(sd, labels.EmptyLabels(), metrics, slog.Default())
+
+	sc := &config.ScrapeConfig{
+		ScrapeConfig: promconfig.ScrapeConfig{
+			JobName:           "e2ezno",
+			ScrapeInterval:    model.Duration(200 * time.Millisecond),
+			ScrapeTimeout:     model.Duration(150 * time.Millisecond),
+			EnableCompression: true,
+		},
+		EnableZstd: false,
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	pool, err := NewPool(ctx, sc, sk, metrics, slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	address := strings.TrimPrefix(exp.URL, "http://")
+	tgt := &discovery.Target{
+		JobName: "e2ezno",
+		Labels: labels.FromStrings(
+			"job", "e2ezno",
+			"instance", address,
+			"__address__", address,
+			"__scheme__", "http",
+			"__metrics_path__", "/metrics",
+			"__scrape_interval__", "200ms",
+			"__scrape_timeout__", "150ms",
+		),
+		SampleLabels: labels.FromStrings("job", "e2ezno", "instance", address),
+		URL:          exp.URL + "/metrics",
+		Interval:     200 * time.Millisecond,
+		Timeout:      150 * time.Millisecond,
+	}
+	pool.Sync([]*discovery.Target{tgt})
+
+	// The scrape fails cleanly: up=0 is reported...
+	waitFor(t, "up=0 series", func() bool {
+		for _, s := range recv.allSamples(t) {
+			if s.labels.Get(labels.MetricName) == "up" && s.labels.Get("job") == "e2ezno" && s.value == 0 {
+				return true
+			}
+		}
+		return false
+	})
+
+	// ...and the zstd frame never reaches the parser (no foo samples).
+	if got := findSamples(recv.allSamples(t), "foo_metric", address); len(got) > 0 {
+		t.Fatalf("foo_metric samples = %d, want 0 (zstd must not reach the parser)", len(got))
+	}
+
+	pool.Stop(false)
+	sd.Close(context.Background())
+}
