@@ -50,7 +50,7 @@ type Pool struct {
 
 // NewPool creates the pool for one scrape job.
 func NewPool(parent context.Context, sc *config.ScrapeConfig, sk *sink.Sink, metrics *observation.Metrics, logger *slog.Logger) (*Pool, error) {
-	fetcher, err := NewFetcher(sc.JobName, sc.HTTPClientConfig, sc.EnableCompression, int64(sc.BodySizeLimit), logger)
+	fetcher, err := NewFetcher(sc.JobName, sc.HTTPClientConfig, sc.EnableCompression, sc.EnableZstd, int64(sc.BodySizeLimit), logger)
 	if err != nil {
 		return nil, err
 	}

@@ -18,7 +18,6 @@ import (
 	"promwriter/internal/observation"
 	"promwriter/internal/parser"
 	"promwriter/internal/relabel"
-	"promwriter/internal/sender"
 )
 
 // WatermarkSamples is the per-scrape buffering threshold: once an appender has
@@ -72,17 +71,25 @@ type AppenderParams struct {
 	Tracker *SeriesTracker
 }
 
+// Egress is a sink's delivery boundary. The main-lane *sender.Sender is
+// queued, sharded and clock-gated; the *sender.ClockLane sends
+// immediately and ungated for the internal clock job. Both implement this
+// single method.
+type Egress interface {
+	Add(ctx context.Context, series parser.Series) bool
+}
+
 // Sink owns the sender-facing pipeline state.
 type Sink struct {
-	sender         *sender.Sender
+	sender         Egress
 	externalLabels labels.Labels
 	metrics        *observation.Metrics
 	logger         *slog.Logger
 }
 
 // NewSink creates the sink.
-func NewSink(s *sender.Sender, externalLabels labels.Labels, metrics *observation.Metrics, logger *slog.Logger) *Sink {
-	return &Sink{sender: s, externalLabels: externalLabels, metrics: metrics, logger: logger}
+func NewSink(e Egress, externalLabels labels.Labels, metrics *observation.Metrics, logger *slog.Logger) *Sink {
+	return &Sink{sender: e, externalLabels: externalLabels, metrics: metrics, logger: logger}
 }
 
 // batchEntry is one series' accumulation inside the micro-batch.

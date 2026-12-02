@@ -8,6 +8,7 @@ import (
 
 	"github.com/prometheus/common/model"
 	promconfig "github.com/prometheus/prometheus/config"
+	"github.com/prometheus/prometheus/discovery"
 )
 
 const fullYAML = `
@@ -146,6 +147,9 @@ remote_write:
 		t.Errorf("default scrape_interval = %v", cfg.Global.ScrapeInterval)
 	}
 	sc := cfg.ScrapeConfigs[0]
+	if !sc.EnableZstd {
+		t.Errorf("enable_zstd default = false, want true")
+	}
 	if sc.ScrapeInterval != cfg.Global.ScrapeInterval {
 		t.Errorf("job scrape_interval = %v, want global %v", sc.ScrapeInterval, cfg.Global.ScrapeInterval)
 	}
@@ -449,5 +453,328 @@ remote_write:
 	}
 	if cfg.RemoteWrite.Authorization.Type != "Custom" {
 		t.Fatalf("authorization.type = %q", cfg.RemoteWrite.Authorization.Type)
+	}
+}
+
+func TestEnableZstd(t *testing.T) {
+	cfg, err := LoadBytes([]byte(`
+scrape_configs:
+  - job_name: j1
+    static_configs:
+      - targets: ["a:1"]
+    enable_zstd: true
+remote_write:
+  url: http://x/api/v1/write
+`))
+	if err != nil {
+		t.Fatalf("LoadBytes: %v", err)
+	}
+	sc := cfg.ScrapeConfigs[0]
+	if !sc.EnableZstd {
+		t.Errorf("enable_zstd = false, want true")
+	}
+	// enable_compression keeps its reference default (true).
+	if !sc.EnableCompression {
+		t.Errorf("enable_compression default = false, want true")
+	}
+}
+
+func TestEnableZstdExplicitFalse(t *testing.T) {
+	cfg, err := LoadBytes([]byte(`
+scrape_configs:
+  - job_name: j1
+    static_configs:
+      - targets: ["a:1"]
+    enable_zstd: false
+remote_write:
+  url: http://x/api/v1/write
+`))
+	if err != nil {
+		t.Fatalf("LoadBytes: %v", err)
+	}
+	sc := cfg.ScrapeConfigs[0]
+	if sc.EnableZstd {
+		t.Errorf("enable_zstd = true, want false")
+	}
+}
+
+func TestEnableZstdWithCompressionDisabled(t *testing.T) {
+	// enable_zstd does not require enable_compression: with compression
+	// off, no Accept-Encoding preference is advertised and the zstd
+	// decode capability stays unused unless a target sends zstd anyway.
+	cfg, err := LoadBytes([]byte(`
+scrape_configs:
+  - job_name: j1
+    static_configs:
+      - targets: ["a:1"]
+    enable_compression: false
+remote_write:
+  url: http://x/api/v1/write
+`))
+	if err != nil {
+		t.Fatalf("LoadBytes: %v", err)
+	}
+	sc := cfg.ScrapeConfigs[0]
+	if !sc.EnableZstd {
+		t.Errorf("enable_zstd default = false, want true")
+	}
+	if sc.EnableCompression {
+		t.Errorf("enable_compression = true, want false")
+	}
+}
+
+func TestEnableZstdMustBeBoolean(t *testing.T) {
+	_, err := LoadBytes([]byte(`
+scrape_configs:
+  - job_name: j1
+    static_configs:
+      - targets: ["a:1"]
+    enable_zstd: "true"
+remote_write:
+  url: http://x/api/v1/write
+`))
+	if err == nil || !strings.Contains(err.Error(), "enable_zstd must be a boolean") {
+		t.Fatalf("err = %v, want enable_zstd boolean type error", err)
+	}
+}
+
+func TestClockCheckConfig(t *testing.T) {
+	cfg, err := LoadBytes([]byte(`
+scrape_configs:
+  - job_name: j1
+    static_configs:
+      - targets: ["a:1"]
+remote_write:
+  url: http://x/api/v1/write
+  clock_check:
+    threshold: 1m
+    interval: 5s
+`))
+	if err != nil {
+		t.Fatalf("LoadBytes: %v", err)
+	}
+	cc := cfg.RemoteWrite.Clock
+	if cc == nil {
+		t.Fatal("clock_check must decode into a non-nil section")
+	}
+	if !cc.IsEnabled() {
+		t.Error("an absent enabled key must mean enabled")
+	}
+	if cc.Threshold != model.Duration(time.Minute) {
+		t.Errorf("clock_check.threshold = %v, want 1m", cc.Threshold)
+	}
+	if cc.Interval != model.Duration(5*time.Second) {
+		t.Errorf("clock_check.interval = %v, want 5s", cc.Interval)
+	}
+
+	// Section absent: enabled with the defaults.
+	cfg, err = LoadBytes([]byte(`
+scrape_configs:
+  - job_name: j1
+    static_configs:
+      - targets: ["a:1"]
+remote_write:
+  url: http://x/api/v1/write
+`))
+	if err != nil {
+		t.Fatalf("LoadBytes: %v", err)
+	}
+	if !cfg.RemoteWrite.Clock.IsEnabled() {
+		t.Error("an absent clock_check section must mean enabled")
+	}
+	if cfg.RemoteWrite.Clock.Threshold != model.Duration(5*time.Minute) {
+		t.Errorf("clock_check.threshold default = %v, want 5m", cfg.RemoteWrite.Clock.Threshold)
+	}
+	if cfg.RemoteWrite.Clock.Interval != model.Duration(30*time.Second) {
+		t.Errorf("clock_check.interval default = %v, want 30s", cfg.RemoteWrite.Clock.Interval)
+	}
+
+	// Section present but empty: same defaults.
+	cfg, err = LoadBytes([]byte(`
+scrape_configs:
+  - job_name: j1
+    static_configs:
+      - targets: ["a:1"]
+remote_write:
+  url: http://x/api/v1/write
+  clock_check:
+`))
+	if err != nil {
+		t.Fatalf("LoadBytes: %v", err)
+	}
+	if !cfg.RemoteWrite.Clock.IsEnabled() {
+		t.Error("an empty clock_check section must mean enabled")
+	}
+	if cfg.RemoteWrite.Clock.Threshold != model.Duration(5*time.Minute) {
+		t.Errorf("clock_check.threshold default = %v, want 5m", cfg.RemoteWrite.Clock.Threshold)
+	}
+
+	// Explicit disable.
+	cfg, err = LoadBytes([]byte(`
+scrape_configs:
+  - job_name: j1
+    static_configs:
+      - targets: ["a:1"]
+remote_write:
+  url: http://x/api/v1/write
+  clock_check:
+    enabled: false
+`))
+	if err != nil {
+		t.Fatalf("LoadBytes: %v", err)
+	}
+	if cfg.RemoteWrite.Clock.IsEnabled() {
+		t.Error("enabled: false must disable the clock check")
+	}
+
+	// Unknown keys are rejected by strict decoding.
+	_, err = LoadBytes([]byte(`
+scrape_configs:
+  - job_name: j1
+    static_configs:
+      - targets: ["a:1"]
+remote_write:
+  url: http://x/api/v1/write
+  clock_check:
+    unknow_key: 1
+`))
+	if err == nil {
+		t.Fatal("unknown clock_check key must be rejected")
+	}
+}
+
+func TestInjectClockJob(t *testing.T) {
+	cfg, err := LoadBytes([]byte(`
+global:
+  scrape_timeout: 10s
+scrape_configs:
+  - job_name: j1
+    static_configs:
+      - targets: ["a:1"]
+remote_write:
+  url: http://x/api/v1/write
+  clock_check:
+    interval: 5s
+`))
+	if err != nil {
+		t.Fatalf("LoadBytes: %v", err)
+	}
+	if err := cfg.InjectClockJob(":9199"); err != nil {
+		t.Fatalf("InjectClockJob: %v", err)
+	}
+	if len(cfg.ScrapeConfigs) != 2 {
+		t.Fatalf("scrape configs = %d, want 2 (user job + injected clock job)", len(cfg.ScrapeConfigs))
+	}
+	sc := cfg.ScrapeConfigs[1]
+	if sc.JobName != ClockJobName {
+		t.Errorf("injected job_name = %q, want %q", sc.JobName, ClockJobName)
+	}
+	if sc.MetricsPath != ClockMetricsPath {
+		t.Errorf("injected metrics_path = %q, want %q", sc.MetricsPath, ClockMetricsPath)
+	}
+	if sc.Scheme != "http" {
+		t.Errorf("injected scheme = %q, want http", sc.Scheme)
+	}
+	if sc.ScrapeInterval != model.Duration(5*time.Second) {
+		t.Errorf("injected scrape_interval = %v, want the clock_check interval 5s", sc.ScrapeInterval)
+	}
+	// The global timeout (10s) exceeds the interval: capped to it.
+	if sc.ScrapeTimeout != model.Duration(5*time.Second) {
+		t.Errorf("injected scrape_timeout = %v, want 5s (capped to the interval)", sc.ScrapeTimeout)
+	}
+	if !sc.HonorTimestamps {
+		t.Error("injected job must honor timestamps (the receiver clock must survive)")
+	}
+	if sc.EnableZstd {
+		t.Error("injected job must not negotiate zstd")
+	}
+	static, ok := sc.ServiceDiscoveryConfigs[0].(discovery.StaticConfig)
+	if !ok || len(static) != 1 {
+		t.Fatalf("injected discovery = %T, want one static group", sc.ServiceDiscoveryConfigs[0])
+	}
+	if addr := string(static[0].Targets[0][model.AddressLabel]); addr != "localhost:9199" {
+		t.Errorf("injected target address = %q, want localhost:9199 (normalized)", addr)
+	}
+	if static[0].Source != ClockJobName {
+		t.Errorf("injected source = %q, want %q", static[0].Source, ClockJobName)
+	}
+
+	// A second injection collides with the reserved name.
+	if err := cfg.InjectClockJob(":9199"); err == nil {
+		t.Fatal("a second injection must be rejected as a reserved-name collision")
+	}
+}
+
+func TestInjectClockJobKeepsShortTimeout(t *testing.T) {
+	cfg, err := LoadBytes([]byte(`
+global:
+  scrape_timeout: 2s
+scrape_configs:
+  - job_name: j1
+    static_configs:
+      - targets: ["a:1"]
+remote_write:
+  url: http://x/api/v1/write
+  clock_check:
+    interval: 5s
+`))
+	if err != nil {
+		t.Fatalf("LoadBytes: %v", err)
+	}
+	if err := cfg.InjectClockJob("192.0.2.1:9199"); err != nil {
+		t.Fatalf("InjectClockJob: %v", err)
+	}
+	sc := cfg.ScrapeConfigs[1]
+	if sc.ScrapeTimeout != model.Duration(2*time.Second) {
+		t.Errorf("injected scrape_timeout = %v, want the global 2s (below the interval, kept)", sc.ScrapeTimeout)
+	}
+	static, ok := sc.ServiceDiscoveryConfigs[0].(discovery.StaticConfig)
+	if !ok || len(static) != 1 {
+		t.Fatalf("injected discovery = %T, want one static group", sc.ServiceDiscoveryConfigs[0])
+	}
+	if addr := string(static[0].Targets[0][model.AddressLabel]); addr != "192.0.2.1:9199" {
+		t.Errorf("injected target address = %q, want 192.0.2.1:9199 (absolute address kept)", addr)
+	}
+}
+
+func TestInjectClockJobCollisionRejected(t *testing.T) {
+	cfg, err := LoadBytes([]byte(`
+scrape_configs:
+  - job_name: promwriter-clock
+    static_configs:
+      - targets: ["a:1"]
+remote_write:
+  url: http://x/api/v1/write
+`))
+	if err != nil {
+		t.Fatalf("LoadBytes: %v", err)
+	}
+	if err := cfg.InjectClockJob(":9199"); err == nil {
+		t.Fatal("a user job named promwriter-clock must be rejected")
+	}
+	if len(cfg.ScrapeConfigs) != 1 {
+		t.Errorf("scrape configs = %d, want 1 (collision rejected before append)", len(cfg.ScrapeConfigs))
+	}
+}
+
+func TestInjectClockJobDisabledNoop(t *testing.T) {
+	cfg, err := LoadBytes([]byte(`
+scrape_configs:
+  - job_name: j1
+    static_configs:
+      - targets: ["a:1"]
+remote_write:
+  url: http://x/api/v1/write
+  clock_check:
+    enabled: false
+`))
+	if err != nil {
+		t.Fatalf("LoadBytes: %v", err)
+	}
+	if err := cfg.InjectClockJob(":9199"); err != nil {
+		t.Fatalf("InjectClockJob: %v", err)
+	}
+	if len(cfg.ScrapeConfigs) != 1 {
+		t.Errorf("scrape configs = %d, want 1 (no injection when disabled)", len(cfg.ScrapeConfigs))
 	}
 }

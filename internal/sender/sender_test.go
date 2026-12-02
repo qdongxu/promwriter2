@@ -348,7 +348,7 @@ func TestSenderReservedHeadersAndDelivery(t *testing.T) {
 		c.Batch.FlushJitter = 0
 		c.Shards = 1
 	})
-	s, err := New(cfg, newTestMetrics(), testLogger())
+	s, err := New(cfg, nil, newTestMetrics(), testLogger())
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -466,7 +466,7 @@ func TestShardBackpressure(t *testing.T) {
 	cfg := rwCfg("http://unused.invalid", func(c *config.RemoteWriteConfig) {
 		c.Queue.MaxPendingSamples = 4
 	})
-	sh := newShard(0, cfg, nil, m, testLogger())
+	sh := newShard(0, cfg, nil, nil, m, testLogger())
 	for i := 0; i < 4; i++ {
 		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 		ok := sh.add(ctx, seriesOf("bp_metric", parser.Sample{Value: float64(i), Timestamp: int64(i)}))
@@ -559,7 +559,7 @@ func TestSenderBreakerDropsAndRecovers(t *testing.T) {
 		c.Timeout = model.Duration(100 * time.Millisecond)
 	})
 	m := newTestMetrics()
-	s, err := New(cfg, m, testLogger())
+	s, err := New(cfg, nil, m, testLogger())
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}

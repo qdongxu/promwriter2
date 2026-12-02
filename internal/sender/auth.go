@@ -102,3 +102,24 @@ func readCredentialFile(path string) (string, error) {
 	}
 	return strings.TrimSpace(string(b)), nil
 }
+
+// receiverHeaders resolves the per-request header map for the remote write
+// receiver: the configured headers plus the resolved Authorization header
+// (if any). The sender shards, the clock monitor's probes, and the clock
+// lane all derive their requests from it. Credential files are read once
+// per call (pipeline build).
+func receiverHeaders(cfg *config.RemoteWriteConfig) (map[string]string, error) {
+	authHeader, err := authHeaderFromConfig(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("remote_write auth: %w", err)
+	}
+	if authHeader == "" {
+		return cfg.Headers, nil
+	}
+	headers := make(map[string]string, len(cfg.Headers)+1)
+	for k, v := range cfg.Headers {
+		headers[k] = v
+	}
+	headers["Authorization"] = authHeader
+	return headers, nil
+}

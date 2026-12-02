@@ -146,7 +146,7 @@ func newEnv(t *testing.T) *testEnv {
 		Timeout:        model.Duration(30 * time.Second),
 		FlushOnShutdown: model.Duration(5 * time.Second),
 	}
-	s, err := sender.New(cfg, metrics, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	s, err := sender.New(cfg, nil, metrics, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatalf("sender.New: %v", err)
 	}
@@ -303,7 +303,7 @@ func TestAppendExternalLabels(t *testing.T) {
 		Retry:  config.RetryConfig{Attempts: 1},
 		Timeout: model.Duration(30 * time.Second),
 	}
-	s, _ := sender.New(cfg, metrics, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	s, _ := sender.New(cfg, nil, metrics, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	snk := NewSink(s, lb("env", "prod", "monitor", "pw"), metrics, slog.New(slog.NewTextHandler(io.Discard, nil)))
 
 	app := snk.NewAppender(context.Background(), baseParams())

@@ -10,7 +10,8 @@ import (
 // registry served at /metrics; they never enter the remote write stream.
 type Metrics struct {
 	// DroppedSamples counts samples dropped by the lossy pipeline.
-	// reason: queue_full | non_retryable | retries_exhausted | scrape_rollback.
+	// reason: queue_full | breaker_open | clock_skew | non_retryable |
+	// out_of_order | duplicate | retries_exhausted | scrape_rollback.
 	DroppedSamples *prometheus.CounterVec
 	// SentSamples counts samples successfully delivered via RW2.
 	SentSamples prometheus.Counter
@@ -38,7 +39,7 @@ func New(reg prometheus.Registerer) *Metrics {
 	return &Metrics{
 		DroppedSamples: factory.NewCounterVec(prometheus.CounterOpts{
 			Name: "promwriter_dropped_samples_total",
-			Help: "Samples dropped by the lossy pipeline, by reason (queue_full, non_retryable, retries_exhausted, scrape_rollback).",
+			Help: "Samples dropped by the lossy pipeline, by reason (queue_full, breaker_open, clock_skew, non_retryable, out_of_order, duplicate, retries_exhausted, scrape_rollback).",
 		}, []string{"reason"}),
 		SentSamples: factory.NewCounter(prometheus.CounterOpts{
 			Name: "promwriter_sent_samples_total",

@@ -54,6 +54,51 @@ type RemoteWriteConfig struct {
 
 	// FlushOnShutdown bounds the final flush when shutting down. Default 15s.
 	FlushOnShutdown model.Duration `yaml:"flush_on_shutdown,omitempty"`
+
+	// ClockCheck gates remote write on the local clock matching the
+	// receiver's clock (see ClockCheckConfig). Default enabled.
+	Clock *ClockCheckConfig `yaml:"clock_check,omitempty"`
+}
+
+// defaultClockThreshold and defaultClockInterval are the clock_check
+// defaults applied by applyDefaults and assumed by InjectClockJob.
+const (
+	defaultClockThreshold = model.Duration(5 * time.Minute)
+	defaultClockInterval  = model.Duration(30 * time.Second)
+)
+
+// ClockCheckConfig configures the receiver clock check. A machine restored
+// from a VM snapshot boots with a wrong clock and calibrates it only after
+// NTP settles; samples carrying such timestamps are rejected or misplaced
+// by the receiver. promwriter probes the receiver's wall clock and, while
+// the local clock differs by more than Threshold, drops all scraped data
+// instead of delivering it (metrics are a renewable resource: stable
+// reporting beats data retention). The measured deviation is reported as
+// promwriter_clock_deviation_seconds (absolute value) on the local /-/clock
+// endpoint, scraped by the internally injected promwriter-clock job and
+// delivered through a dedicated ungated egress lane with the receiver's
+// timestamp, so it stays observable while the gate is closed.
+type ClockCheckConfig struct {
+	// Enabled controls the check. A nil value (absent clock_check section
+	// or absent enabled key) means enabled; false disables it.
+	Enabled *bool `yaml:"enabled,omitempty"`
+	// Threshold is the maximum tolerated absolute difference between the
+	// local clock and the receiver clock before remote write is gated.
+	// Default 5m, equal to Prometheus's default --query.lookback-delta: a
+	// steady skew within it stays visible to default instant queries.
+	Threshold model.Duration `yaml:"threshold,omitempty"`
+	// Interval is the probe period; the gate follows the latest
+	// successful probe. Default 30s.
+	Interval model.Duration `yaml:"interval,omitempty"`
+}
+
+// IsEnabled reports whether the clock check is active: a nil section or a
+// nil enabled key means enabled, explicit false disables it.
+func (c *ClockCheckConfig) IsEnabled() bool {
+	if c == nil || c.Enabled == nil {
+		return true
+	}
+	return *c.Enabled
 }
 
 // QueueConfig configures a single shard's queue.
@@ -135,6 +180,15 @@ func (c *RemoteWriteConfig) applyDefaults() {
 	}
 	if c.FlushOnShutdown <= 0 {
 		c.FlushOnShutdown = model.Duration(15 * time.Second)
+	}
+	if c.Clock == nil {
+		c.Clock = &ClockCheckConfig{}
+	}
+	if c.Clock.Threshold <= 0 {
+		c.Clock.Threshold = defaultClockThreshold
+	}
+	if c.Clock.Interval <= 0 {
+		c.Clock.Interval = defaultClockInterval
 	}
 }
 

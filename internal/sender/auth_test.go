@@ -142,7 +142,7 @@ func TestSenderNewMergesAuthHeader(t *testing.T) {
 	cfg.URL = "http://127.0.0.1:1/api/v1/write"
 
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	s, err := New(cfg, observation.New(prometheus.NewRegistry()), logger)
+	s, err := New(cfg, nil, observation.New(prometheus.NewRegistry()), logger)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}

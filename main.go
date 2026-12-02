@@ -14,13 +14,18 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"strconv"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+	// 注册 promhttp 的 zstd 扩展（client_golang v1.21 起 opt-in）：
+	// /metrics 端点对声明 zstd 的抓取方提供 zstd 响应（SpeedFastest 级）。
+	_ "github.com/prometheus/client_golang/prometheus/promhttp/zstd"
 
 	"promwriter/internal/config"
 	"promwriter/internal/discovery"
@@ -88,14 +93,19 @@ var errReloadFatal = errors.New("fatal reload error")
 // pipeline 持有一版管线（sender/sink/pools + discovery 消费者）。
 // discovery.Manager 是进程级单例，不随管线重建（与 Prometheus reload 语义一致，
 // 也避免 SD 指标二次注册）；每版管线有自己的 ctx：取消即停消费者并中止在途抓取。
+// clockMon 是本版管线的时钟探测（含门控状态），clockSink 是内部
+// promwriter-clock job 的旁路出口（见 buildPipeline）；二者在 clock check
+// 关闭时为 nil。
 type pipeline struct {
-	cfg    *config.Config
-	sender *sender.Sender
-	sink   *sink.Sink
-	disc   *discovery.Manager // 引用，用于 fallback 时回滚 ApplyConfig
-	pools  map[string]*scrape.Pool
-	mu     sync.Mutex
-	cancel context.CancelFunc
+	cfg       *config.Config
+	sender    *sender.Sender
+	sink      *sink.Sink
+	disc      *discovery.Manager // 引用，用于 fallback 时回滚 ApplyConfig
+	pools     map[string]*scrape.Pool
+	clockMon  *sender.ClockMonitor
+	clockSink *sink.Sink
+	mu        sync.Mutex
+	cancel    context.CancelFunc
 }
 
 func (r *pipeline) stop(flushCtx context.Context, logger *slog.Logger, emitStaleness bool) {
@@ -108,11 +118,14 @@ func (r *pipeline) stop(flushCtx context.Context, logger *slog.Logger, emitStale
 	r.cancel()
 
 	// 停抓取循环（staleness 标记经 sender 队列送出），再关 sender
-	// （flush 窗口内冲刷）。
+	// （flush 窗口内冲刷），最后停时钟探测。
 	for _, p := range pools {
 		p.Stop(emitStaleness)
 	}
 	r.sender.Close(flushCtx)
+	if r.clockMon != nil {
+		r.clockMon.Stop()
+	}
 }
 
 func run(configFile, httpListen string, logger *slog.Logger) error {
@@ -136,14 +149,20 @@ func run(configFile, httpListen string, logger *slog.Logger) error {
 	sigterm := make(chan os.Signal, 1)
 	signal.Notify(sigterm, syscall.SIGINT, syscall.SIGTERM)
 
-	// ---- HTTP（/metrics、/-/healthy、/-/ready、/-/reload）----
+	// ---- HTTP（/metrics、/-/healthy、/-/ready、/-/reload、/-/clock）----
+	// clockSrc 持有当前管线的时钟监视器：/-/clock 每次请求时读取，
+	// reload 重建管线后无需重启 HTTP 服务器即可切换到新监视器。
 	ready := make(chan struct{})
 	reloadCh := make(chan chan error)
-	httpSrv := startHTTP(httpListen, reg, ready, reloadCh, logger)
+	clockSrc := &atomic.Pointer[sender.ClockMonitor]{}
+	httpSrv := startHTTP(httpListen, reg, ready, reloadCh, clockSrc, logger)
 
 	// ---- 装配第一版管线 ----
 	cfg, err := config.Load(configFile)
 	if err != nil {
+		return fmt.Errorf("initial load: %w", err)
+	}
+	if err := cfg.InjectClockJob(httpListen); err != nil {
 		return fmt.Errorf("initial load: %w", err)
 	}
 	dm, err := discovery.NewManager(ctx, logger, reg)
@@ -158,7 +177,7 @@ func run(configFile, httpListen string, logger *slog.Logger) error {
 			logger.Error("discovery manager stopped", "err", err)
 		}
 	}()
-	rt, err := buildPipeline(cfg, dm, ctx, metrics, logger)
+	rt, err := buildPipeline(cfg, dm, ctx, metrics, logger, clockSrc)
 	if err != nil {
 		return fmt.Errorf("initial pipeline: %w", err)
 	}
@@ -172,7 +191,7 @@ func run(configFile, httpListen string, logger *slog.Logger) error {
 	for {
 		select {
 		case <-sighup:
-			if err := reload(&rt, dm, configFile, ctx, metrics, logger); err != nil {
+			if err := reload(&rt, dm, configFile, httpListen, ctx, metrics, logger, clockSrc); err != nil {
 				if errors.Is(err, errReloadFatal) {
 					httpSrv.Shutdown(context.Background())
 					return err
@@ -181,7 +200,7 @@ func run(configFile, httpListen string, logger *slog.Logger) error {
 			}
 
 		case ec := <-reloadCh: // POST /-/reload
-			err := reload(&rt, dm, configFile, ctx, metrics, logger)
+			err := reload(&rt, dm, configFile, httpListen, ctx, metrics, logger, clockSrc)
 			select {
 			case ec <- err:
 			default:
@@ -220,9 +239,12 @@ func run(configFile, httpListen string, logger *slog.Logger) error {
 //  2. 通过后停旧管线（发 staleness、flush 窗口冲刷）；
 //  3. 构建新管线——若构建失败，尝试按旧配置重建；旧配置也起不来才视为致命
 //     （返回 errReloadFatal，进程退出）。
-func reload(rt **pipeline, dm *discovery.Manager, configFile string, parent context.Context, metrics *observation.Metrics, logger *slog.Logger) error {
+func reload(rt **pipeline, dm *discovery.Manager, configFile, httpListen string, parent context.Context, metrics *observation.Metrics, logger *slog.Logger, clockSrc *atomic.Pointer[sender.ClockMonitor]) error {
 	newCfg, err := config.Load(configFile)
 	if err != nil {
+		return fmt.Errorf("config invalid, keeping current pipeline: %w", err)
+	}
+	if err := newCfg.InjectClockJob(httpListen); err != nil {
 		return fmt.Errorf("config invalid, keeping current pipeline: %w", err)
 	}
 	if err := dm.ApplyConfig(newCfg); err != nil {
@@ -234,13 +256,13 @@ func reload(rt **pipeline, dm *discovery.Manager, configFile string, parent cont
 	defer flushCancel()
 	old.stop(flushCtx, logger, true) // reload：目标全部按消失处理，发 staleness
 
-	newRt, err := buildPipeline(newCfg, dm, parent, metrics, logger)
+	newRt, err := buildPipeline(newCfg, dm, parent, metrics, logger, clockSrc)
 	if err != nil {
 		logger.Error("building new pipeline failed; rolling back to previous config", "err", err)
 		if derr := dm.ApplyConfig(old.cfg); derr != nil {
 			return fmt.Errorf("%w: new pipeline: %v; discovery rollback: %w", errReloadFatal, err, derr)
 		}
-		fbRt, fbErr := buildPipeline(old.cfg, dm, parent, metrics, logger)
+		fbRt, fbErr := buildPipeline(old.cfg, dm, parent, metrics, logger, clockSrc)
 		if fbErr != nil {
 			return fmt.Errorf("%w: new pipeline: %v; fallback pipeline: %w", errReloadFatal, err, fbErr)
 		}
@@ -254,17 +276,38 @@ func reload(rt **pipeline, dm *discovery.Manager, configFile string, parent cont
 
 // buildPipeline 装配一版管线：sender → sink → pools + discovery 消费者。
 // 调用方负责先 dm.ApplyConfig(cfg)。每版管线有独立 ctx（parent 的子 ctx）。
-func buildPipeline(cfg *config.Config, dm *discovery.Manager, parent context.Context, metrics *observation.Metrics, logger *slog.Logger) (*pipeline, error) {
+// clockSrc 持有本版管线的时钟监视器（/-/clock 端点读取）。
+func buildPipeline(cfg *config.Config, dm *discovery.Manager, parent context.Context, metrics *observation.Metrics, logger *slog.Logger, clockSrc *atomic.Pointer[sender.ClockMonitor]) (*pipeline, error) {
 	ctx, cancel := context.WithCancel(parent)
 
-	sd, err := sender.New(cfg.RemoteWrite, metrics, logger)
+	// 时钟旁路：内部 promwriter-clock job 专用出口，绕过队列与门控。
+	// clock check 关闭时三者均为 nil（InjectClockJob 未注入该 job，
+	// 旁路分支不会触发）。
+	var clockMon *sender.ClockMonitor
+	var clockSink *sink.Sink
+	if cfg.RemoteWrite.Clock != nil && cfg.RemoteWrite.Clock.IsEnabled() {
+		mon, merr := sender.NewClockMonitor(cfg.RemoteWrite, logger)
+		if merr != nil {
+			cancel()
+			return nil, fmt.Errorf("clock monitor: %w", merr)
+		}
+		lane, lerr := sender.NewClockLane(cfg.RemoteWrite, metrics, logger)
+		if lerr != nil {
+			cancel()
+			return nil, fmt.Errorf("clock lane: %w", lerr)
+		}
+		clockMon = mon
+		clockSink = sink.NewSink(lane, cfg.Global.ExternalLabels, metrics, logger)
+	}
+
+	sd, err := sender.New(cfg.RemoteWrite, clockMon, metrics, logger)
 	if err != nil {
 		cancel()
 		return nil, fmt.Errorf("sender: %w", err)
 	}
 	sk := sink.NewSink(sd, cfg.Global.ExternalLabels, metrics, logger)
 
-	rt := &pipeline{cfg: cfg, sender: sd, sink: sk, disc: dm, pools: map[string]*scrape.Pool{}, cancel: cancel}
+	rt := &pipeline{cfg: cfg, sender: sd, sink: sk, disc: dm, clockMon: clockMon, clockSink: clockSink, pools: map[string]*scrape.Pool{}, cancel: cancel}
 
 	// discovery → targets → pools（管线 ctx 取消后消费者退出；SyncCh 本身
 	// 属于进程级 discovery manager，保持打开）。
@@ -286,8 +329,15 @@ func buildPipeline(cfg *config.Config, dm *discovery.Manager, parent context.Con
 					}
 					pool, ok := rt.pools[jobName]
 					if !ok {
+						// 内部时钟 job 走旁路出口；clock check 关闭时
+						// clockSink 为 nil，同名用户 job（此时允许存在）
+						// 走主出口。
+						jobSink := rt.sink
+						if jobName == config.ClockJobName && rt.clockSink != nil {
+							jobSink = rt.clockSink
+						}
 						var err error
-						pool, err = scrape.NewPool(ctx, sc, sk, metrics, logger.With("job", jobName))
+						pool, err = scrape.NewPool(ctx, sc, jobSink, metrics, logger.With("job", jobName))
 						if err != nil {
 							logger.Error("creating scrape pool", "job", jobName, "err", err)
 							continue
@@ -302,6 +352,14 @@ func buildPipeline(cfg *config.Config, dm *discovery.Manager, parent context.Con
 		}
 	}()
 
+	// 时钟探测最后启动：此后不再有失败路径，无泄漏风险；停止顺序由
+	// pipeline.stop 保证（pools → sender → monitor）。启动前 allow=false
+	// （UNKNOWN），首个成功探测放行前主出口保持丢弃。
+	if clockMon != nil {
+		go clockMon.Run()
+		clockSrc.Store(clockMon)
+	}
+
 	return rt, nil
 }
 
@@ -314,12 +372,31 @@ func (r *pipeline) scrapeConfig(jobName string) (*config.ScrapeConfig, bool) {
 	return nil, false
 }
 
-func startHTTP(listen string, reg *prometheus.Registry, ready <-chan struct{}, reloadCh chan chan error, logger *slog.Logger) *http.Server {
+// startHTTP 启动自观测服务器。clockSrc 持有当前管线的时钟监视器；
+// reload 重建管线后原子切换，无需重启 HTTP 服务器。
+func startHTTP(listen string, reg *prometheus.Registry, ready <-chan struct{}, reloadCh chan chan error, clockSrc *atomic.Pointer[sender.ClockMonitor], logger *slog.Logger) *http.Server {
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{}))
 	mux.HandleFunc("/-/healthy", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		fmt.Fprintln(w, "promwriter is healthy")
+	})
+	// /-/clock 由内部 promwriter-clock job 抓取（也供人工诊断）：
+	// 输出 promwriter_clock_deviation_seconds（|偏差|，绝对值），
+	// 时间戳为探测对端的服务器时钟（毫秒）。首次成功探测之前仅输出
+	// HELP/TYPE 头，无样本行。clock check 关闭时同理（恒无样本行）。
+	mux.HandleFunc("/-/clock", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+		fmt.Fprintf(w, "# HELP %s %s\n", sender.ClockDeviationMetric, sender.ClockDeviationHelp)
+		fmt.Fprintf(w, "# TYPE %s gauge\n", sender.ClockDeviationMetric)
+		if m := clockSrc.Load(); m != nil {
+			if deviation, serverTS, ok := m.Snapshot(); ok {
+				fmt.Fprintf(w, "%s %s %d\n",
+					sender.ClockDeviationMetric,
+					strconv.FormatFloat(deviation, 'g', -1, 64),
+					serverTS)
+			}
+		}
 	})
 	mux.HandleFunc("/-/ready", func(w http.ResponseWriter, r *http.Request) {
 		select {
