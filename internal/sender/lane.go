@@ -39,6 +39,7 @@ type ClockLane struct {
 // and is constructed with a single attempt: a dropped sample is retried by
 // the next scrape, not by the transport.
 func NewClockLane(cfg *config.RemoteWriteConfig, metrics *observation.Metrics, logger *slog.Logger) (*ClockLane, error) {
+	dm := metrics.ForDestination(cfg.Name)
 	headers, err := receiverHeaders(cfg)
 	if err != nil {
 		return nil, err
@@ -50,7 +51,7 @@ func NewClockLane(cfg *config.RemoteWriteConfig, metrics *observation.Metrics, l
 		1, // single attempt; retries come from the scrape interval
 		time.Duration(cfg.Retry.MinBackoff),
 		time.Duration(cfg.Retry.MaxBackoff),
-		metrics,
+		dm,
 		logger,
 	)
 	return &ClockLane{

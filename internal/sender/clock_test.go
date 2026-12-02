@@ -343,7 +343,7 @@ func TestSenderClockGate(t *testing.T) {
 	waitFor(t, 5*time.Second, func() bool {
 		return !s.Add(context.Background(), sample)
 	}, "Add must fail while the clock gate is closed")
-	if got := testutil.ToFloat64(metrics.DroppedSamples.WithLabelValues("clock_skew")); got < 1 {
+	if got := testutil.ToFloat64(metrics.DroppedSamples.WithLabelValues("d", "clock_skew")); got < 1 {
 		t.Errorf("dropped_samples{clock_skew} = %v, want >= 1", got)
 	}
 
@@ -364,14 +364,15 @@ func newGatedShard(t *testing.T) (*shard, *ClockMonitor, *observation.Metrics) {
 	t.Helper()
 	cfg := rwCfg("http://127.0.0.1:1/api/v1/write", nil)
 	metrics := newTestMetrics()
-	client := NewClient(cfg.URL, nil, time.Second, 1, 10*time.Millisecond, 50*time.Millisecond, metrics, testLogger())
+	dm := destMetrics(metrics)
+	client := NewClient(cfg.URL, nil, time.Second, 1, 10*time.Millisecond, 50*time.Millisecond, dm, testLogger())
 	m, err := NewClockMonitor(cfg, clockCfg(time.Minute, 1*time.Second), testLogger())
 	if err != nil {
 		t.Fatalf("NewClockMonitor: %v", err)
 	}
 	t.Cleanup(m.cancel)
 	m.allow.Store(false)
-	sh := newShard(0, cfg, client, m, metrics, testLogger())
+	sh := newShard(0, cfg, client, m, dm, testLogger())
 	return sh, m, metrics
 }
 
@@ -382,7 +383,7 @@ func TestGatedDrainAndFlushDrops(t *testing.T) {
 
 	sh.drainAndFlush()
 
-	if got := testutil.ToFloat64(metrics.DroppedSamples.WithLabelValues("clock_skew")); got != 1 {
+	if got := testutil.ToFloat64(metrics.DroppedSamples.WithLabelValues("d", "clock_skew")); got != 1 {
 		t.Errorf("dropped_samples{clock_skew} = %v, want 1", got)
 	}
 	if len(sh.queue) != 0 {
@@ -397,7 +398,7 @@ func TestGatedProbeDropsWithoutSending(t *testing.T) {
 
 	sh.probe()
 
-	if got := testutil.ToFloat64(metrics.DroppedSamples.WithLabelValues("clock_skew")); got != 1 {
+	if got := testutil.ToFloat64(metrics.DroppedSamples.WithLabelValues("d", "clock_skew")); got != 1 {
 		t.Errorf("dropped_samples{clock_skew} = %v, want 1", got)
 	}
 	if len(sh.queue) != 0 {
@@ -417,14 +418,15 @@ func TestShardRunDropsQueuedWhileGated(t *testing.T) {
 		c.Batch.FlushJitter = 0
 	})
 	metrics := newTestMetrics()
-	client := NewClient(cfg.URL, nil, time.Second, 1, 10*time.Millisecond, 50*time.Millisecond, metrics, testLogger())
+	dm := destMetrics(metrics)
+	client := NewClient(cfg.URL, nil, time.Second, 1, 10*time.Millisecond, 50*time.Millisecond, dm, testLogger())
 	m, err := NewClockMonitor(cfg, clockCfg(time.Minute, 1*time.Second), testLogger())
 	if err != nil {
 		t.Fatalf("NewClockMonitor: %v", err)
 	}
 	t.Cleanup(m.cancel)
 	m.allow.Store(false)
-	sh := newShard(0, cfg, client, m, metrics, testLogger())
+	sh := newShard(0, cfg, client, m, dm, testLogger())
 
 	var wg sync.WaitGroup
 	wg.Add(1)
@@ -438,10 +440,10 @@ func TestShardRunDropsQueuedWhileGated(t *testing.T) {
 	sh.pending.Add(1)
 
 	waitFor(t, 2*time.Second, func() bool {
-		return testutil.ToFloat64(metrics.DroppedSamples.WithLabelValues("clock_skew")) >= 1
+		return testutil.ToFloat64(metrics.DroppedSamples.WithLabelValues("d", "clock_skew")) >= 1
 	}, "worker must discard a queued series while gated")
 
-	if got := testutil.ToFloat64(metrics.DroppedSamples.WithLabelValues("clock_skew")); got != 1 {
+	if got := testutil.ToFloat64(metrics.DroppedSamples.WithLabelValues("d", "clock_skew")); got != 1 {
 		t.Errorf("dropped_samples{clock_skew} = %v, want exactly 1", got)
 	}
 }

@@ -28,6 +28,7 @@ type Sender struct {
 	shards  []*shard
 	wg      sync.WaitGroup
 	metrics *observation.Metrics
+	dm      *observation.DestMetrics
 	logger  *slog.Logger
 }
 
@@ -36,6 +37,9 @@ type Sender struct {
 // state on their hot paths and drop everything while it is closed. The
 // monitor itself is started and stopped by the pipeline, not here.
 func New(cfg *config.RemoteWriteConfig, clock *ClockMonitor, metrics *observation.Metrics, logger *slog.Logger) (*Sender, error) {
+	// Bind the sender-domain metrics to this destination (entry name)
+	// before anything else so every report below carries the label.
+	dm := metrics.ForDestination(cfg.Name)
 	// Resolve auth (reads credential files) before wiring the client; errors
 	// surface at startup/reload time.
 	headers, err := receiverHeaders(cfg)
@@ -49,7 +53,7 @@ func New(cfg *config.RemoteWriteConfig, clock *ClockMonitor, metrics *observatio
 		cfg.Retry.Attempts,
 		time.Duration(cfg.Retry.MinBackoff),
 		time.Duration(cfg.Retry.MaxBackoff),
-		metrics,
+		dm,
 		logger,
 	)
 	s := &Sender{
@@ -57,10 +61,11 @@ func New(cfg *config.RemoteWriteConfig, clock *ClockMonitor, metrics *observatio
 		client:  client,
 		shards:  make([]*shard, cfg.Shards),
 		metrics: metrics,
+		dm:      dm,
 		logger:  logger,
 	}
 	for i := range s.shards {
-		s.shards[i] = newShard(i, cfg, client, clock, metrics, logger)
+		s.shards[i] = newShard(i, cfg, client, clock, dm, logger)
 		s.wg.Add(1)
 		go s.shards[i].run(&s.wg)
 	}
@@ -127,7 +132,8 @@ type shard struct {
 	failures   int          // consecutive failed flushes (closed state)
 	pending    atomic.Int64 // samples queued but not yet consumed
 	maxPending int64        // per-shard pending-sample budget
-	shardLabel string       // cached metric label
+	dm         *observation.DestMetrics // destination-bound metrics
+	shardLabel string       // cached shard label
 }
 
 // breakerThreshold is the number of consecutive failed flushes that opens
@@ -138,7 +144,7 @@ const breakerThreshold = 2
 // while waiting for queue room.
 const backpressurePoll = 20 * time.Millisecond
 
-func newShard(idx int, cfg *config.RemoteWriteConfig, client *Client, clock *ClockMonitor, metrics *observation.Metrics, logger *slog.Logger) *shard {
+func newShard(idx int, cfg *config.RemoteWriteConfig, client *Client, clock *ClockMonitor, dm *observation.DestMetrics, logger *slog.Logger) *shard {
 	maxPending := int64(cfg.Queue.MaxPendingSamples)
 	sh := &shard{
 		idx: idx,
@@ -150,7 +156,7 @@ func newShard(idx int, cfg *config.RemoteWriteConfig, client *Client, clock *Clo
 		clock:      clock,
 		batch:      newBatcher(cfg.Batch.Samples, cfg.Batch.Bytes, newMetadataCache()),
 		cfg:        cfg,
-		metrics:    metrics,
+		dm:         dm,
 		logger:     logger,
 		stopCh:     make(chan struct{}),
 		maxPending: maxPending,
@@ -164,17 +170,13 @@ func newShard(idx int, cfg *config.RemoteWriteConfig, client *Client, clock *Clo
 // promwriter_shard_breaker_open gauge so the fail-fast state is queryable.
 func (sh *shard) setBreaker(open bool) {
 	sh.open.Store(open)
-	v := 0.0
-	if open {
-		v = 1.0
-	}
-	sh.metrics.BreakerOpen.WithLabelValues(sh.shardLabel).Set(v)
+	sh.dm.SetBreakerOpen(sh.shardLabel, open)
 }
 
 // updateQueueGauge mirrors the pending-sample count into
 // promwriter_shard_queue_length (called from the worker loop).
 func (sh *shard) updateQueueGauge() {
-	sh.metrics.ShardQueueLength.WithLabelValues(sh.shardLabel).Set(float64(sh.pending.Load()))
+	sh.dm.SetQueueLength(sh.shardLabel, float64(sh.pending.Load()))
 }
 
 // tryAdd attempts a non-blocking enqueue. Returns (true, false) when the
@@ -187,13 +189,13 @@ func (sh *shard) tryAdd(series parser.Series) (accepted, congested bool) {
 	n := int64(len(series.Samples) + len(series.Histogram))
 	// Environment error confirmed: fail fast, no queuing.
 	if sh.open.Load() {
-		sh.metrics.DroppedSamples.WithLabelValues("breaker_open").Add(float64(n))
+		sh.dm.AddDrop("breaker_open", float64(n))
 		return false, false
 	}
 	// Clock gate closed (skew beyond threshold or UNKNOWN): the local
 	// clock is untrustworthy, so nothing is enqueued either.
 	if !sh.clock.allowed() {
-		sh.metrics.DroppedSamples.WithLabelValues("clock_skew").Add(float64(n))
+		sh.dm.AddDrop("clock_skew", float64(n))
 		return false, false
 	}
 	if sh.pending.Load()+n <= sh.maxPending {
@@ -218,10 +220,10 @@ func (sh *shard) add(ctx context.Context, series parser.Series) bool {
 		// drain, staying interruptible by the producer and by shutdown.
 		select {
 		case <-ctx.Done():
-			sh.metrics.DroppedSamples.WithLabelValues("queue_full").Add(float64(len(series.Samples) + len(series.Histogram)))
+			sh.dm.AddDrop("queue_full", float64(len(series.Samples)+len(series.Histogram)))
 			return false
 		case <-sh.stopCh:
-			sh.metrics.DroppedSamples.WithLabelValues("queue_full").Add(float64(len(series.Samples) + len(series.Histogram)))
+			sh.dm.AddDrop("queue_full", float64(len(series.Samples)+len(series.Histogram)))
 			return false
 		case <-time.After(backpressurePoll):
 			// Re-check breaker state and budget.
@@ -272,7 +274,7 @@ func (sh *shard) run(wg *sync.WaitGroup) {
 			sh.pending.Add(-int64(len(series.Samples) + len(series.Histogram)))
 			// Residue enqueued before the gate closed: discard, never send.
 			if !sh.clock.allowed() {
-				sh.metrics.DroppedSamples.WithLabelValues("clock_skew").Add(float64(len(series.Samples) + len(series.Histogram)))
+				sh.dm.AddDrop("clock_skew", float64(len(series.Samples)+len(series.Histogram)))
 				continue
 			}
 			sh.batch.Add(series)
@@ -387,7 +389,7 @@ func (sh *shard) dropAll(reason string) {
 		default:
 			sh.pending.Store(0)
 			if n > 0 {
-				sh.metrics.DroppedSamples.WithLabelValues(reason).Add(float64(n))
+				sh.dm.AddDrop(reason, float64(n))
 			}
 			return
 		}
@@ -415,6 +417,6 @@ func (sh *shard) flush(ctx context.Context) (bool, error) {
 	if err != nil && ctx.Err() == nil {
 		sh.logger.Error("sending RW2 request", "shard", sh.idx, "error", err)
 	}
-	sh.metrics.FlushDuration.Observe(time.Since(start).Seconds())
+	sh.dm.ObserveFlushDuration(time.Since(start).Seconds())
 	return ok, err
 }

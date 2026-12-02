@@ -26,6 +26,11 @@ func newTestMetrics() *observation.Metrics {
 	return observation.New(prometheus.NewRegistry())
 }
 
+// destMetrics binds a test Metrics to the destination name rwCfg uses.
+func destMetrics(m *observation.Metrics) *observation.DestMetrics {
+	return m.ForDestination("d")
+}
+
 func testLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
 }
@@ -50,6 +55,7 @@ func seriesOf(name string, samples ...parser.Sample) parser.Series {
 // (mirrors config.RemoteWriteConfig.applyDefaults, which is unexported).
 func rwCfg(url string, mutate func(*config.RemoteWriteConfig)) *config.RemoteWriteConfig {
 	c := &config.RemoteWriteConfig{
+		Name:    "d",
 		URL:     url,
 		Headers: map[string]string{"X-Custom": "v1"},
 		Timeout: model.Duration(30 * time.Second),
@@ -407,7 +413,7 @@ func TestClientRetriesOn5xx(t *testing.T) {
 	})
 	client := NewClient(cfg.URL, cfg.Headers, time.Second, cfg.Retry.Attempts,
 		time.Duration(cfg.Retry.MinBackoff), time.Duration(cfg.Retry.MaxBackoff),
-		newTestMetrics(), testLogger())
+		destMetrics(newTestMetrics()), testLogger())
 
 	if ok, err := client.Send(context.Background(), []byte("body"), 1); err != nil || !ok {
 		t.Fatalf("Send after retries: ok=%v err=%v, want ok=true nil", ok, err)
@@ -425,7 +431,7 @@ func TestClientNoRetryOn4xx(t *testing.T) {
 	cfg := rwCfg(srv.URL, nil)
 	client := NewClient(cfg.URL, cfg.Headers, time.Second, cfg.Retry.Attempts,
 		time.Duration(cfg.Retry.MinBackoff), time.Duration(cfg.Retry.MaxBackoff),
-		newTestMetrics(), testLogger())
+		destMetrics(newTestMetrics()), testLogger())
 
 	if ok, err := client.Send(context.Background(), []byte("body"), 1); err != nil || ok {
 		t.Fatalf("4xx must be dropped (ok=false, nil err), got ok=%v err=%v", ok, err)
@@ -447,7 +453,7 @@ func TestClientRetriesExhaustedDrops(t *testing.T) {
 	})
 	client := NewClient(cfg.URL, cfg.Headers, time.Second, cfg.Retry.Attempts,
 		time.Duration(cfg.Retry.MinBackoff), time.Duration(cfg.Retry.MaxBackoff),
-		newTestMetrics(), testLogger())
+		destMetrics(newTestMetrics()), testLogger())
 
 	if ok, err := client.Send(context.Background(), []byte("body"), 1); err != nil || ok {
 		t.Fatalf("exhausted retries must drop (ok=false, nil err), got ok=%v err=%v", ok, err)
@@ -466,7 +472,8 @@ func TestShardBackpressure(t *testing.T) {
 	cfg := rwCfg("http://unused.invalid", func(c *config.RemoteWriteConfig) {
 		c.Queue.MaxPendingSamples = 4
 	})
-	sh := newShard(0, cfg, nil, nil, m, testLogger())
+	dm := destMetrics(m)
+	sh := newShard(0, cfg, nil, nil, dm, testLogger())
 	for i := 0; i < 4; i++ {
 		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 		ok := sh.add(ctx, seriesOf("bp_metric", parser.Sample{Value: float64(i), Timestamp: int64(i)}))
@@ -479,10 +486,10 @@ func TestShardBackpressure(t *testing.T) {
 		t.Fatalf("queue len = %d, want 4 (budget)", len(sh.queue))
 	}
 	sh.updateQueueGauge()
-	if n := testutil.ToFloat64(m.ShardQueueLength.WithLabelValues("0")); n != 4 {
+	if n := testutil.ToFloat64(m.ShardQueueLength.WithLabelValues("d", "0")); n != 4 {
 		t.Errorf("shard queue length = %v, want 4", n)
 	}
-	if n := testutil.ToFloat64(m.BreakerOpen.WithLabelValues("0")); n != 0 {
+	if n := testutil.ToFloat64(m.BreakerOpen.WithLabelValues("d", "0")); n != 0 {
 		t.Errorf("breaker open = %v, want 0 (closed)", n)
 	}
 
@@ -497,14 +504,14 @@ func TestShardBackpressure(t *testing.T) {
 	if elapsed := time.Since(start); elapsed < 40*time.Millisecond {
 		t.Errorf("add returned after %v; it must have waited for the worker, not dropped instantly", elapsed)
 	}
-	if n := testutil.ToFloat64(m.DroppedSamples.WithLabelValues("queue_full")); n != 1 {
+	if n := testutil.ToFloat64(m.DroppedSamples.WithLabelValues("d", "queue_full")); n != 1 {
 		t.Errorf("queue_full dropped = %v, want 1", n)
 	}
 
 	// Breaker open (environment error): fail fast, no waiting. The state is
 	// mirrored into the promwriter_shard_breaker_open gauge.
 	sh.setBreaker(true)
-	if n := testutil.ToFloat64(m.BreakerOpen.WithLabelValues("0")); n != 1 {
+	if n := testutil.ToFloat64(m.BreakerOpen.WithLabelValues("d", "0")); n != 1 {
 		t.Errorf("breaker open = %v, want 1 (open)", n)
 	}
 	ctx2, cancel2 := context.WithTimeout(context.Background(), 50*time.Millisecond)
@@ -512,7 +519,7 @@ func TestShardBackpressure(t *testing.T) {
 	if sh.add(ctx2, seriesOf("bp_metric", parser.Sample{Value: 100, Timestamp: 100})) {
 		t.Fatalf("add with breaker open must be dropped immediately")
 	}
-	if n := testutil.ToFloat64(m.DroppedSamples.WithLabelValues("breaker_open")); n != 1 {
+	if n := testutil.ToFloat64(m.DroppedSamples.WithLabelValues("d", "breaker_open")); n != 1 {
 		t.Errorf("breaker_open dropped = %v, want 1", n)
 	}
 }
@@ -585,10 +592,10 @@ func TestSenderBreakerDropsAndRecovers(t *testing.T) {
 		time.Sleep(2 * time.Millisecond)
 	}
 	time.Sleep(100 * time.Millisecond)
-	if n := testutil.ToFloat64(m.DroppedSamples.WithLabelValues("retries_exhausted")); n < 2 {
+	if n := testutil.ToFloat64(m.DroppedSamples.WithLabelValues("d", "retries_exhausted")); n < 2 {
 		t.Errorf("retries_exhausted = %v, want >= 2 (the two breaker-opening flush attempts)", n)
 	}
-	if n := testutil.ToFloat64(m.DroppedSamples.WithLabelValues("breaker_open")); n < 1 {
+	if n := testutil.ToFloat64(m.DroppedSamples.WithLabelValues("d", "breaker_open")); n < 1 {
 		t.Errorf("breaker_open = %v, want >= 1 (queued data dropped at open + fail-fast adds)", n)
 	}
 
@@ -649,15 +656,15 @@ func TestClient4xxDropReasons(t *testing.T) {
 			defer srv.Close()
 
 			m := newTestMetrics()
-			c := NewClient(srv.URL, nil, 500*time.Millisecond, 1, 10*time.Millisecond, 50*time.Millisecond, m, testLogger())
+			c := NewClient(srv.URL, nil, 500*time.Millisecond, 1, 10*time.Millisecond, 50*time.Millisecond, destMetrics(m), testLogger())
 			if ok, err := c.Send(context.Background(), []byte("payload"), 7); err != nil || ok {
 				t.Fatalf("4xx must drop (ok=false, nil err), got ok=%v err=%v", ok, err)
 			}
-			if got := testutil.ToFloat64(m.DroppedSamples.WithLabelValues(tc.reason)); got != 7 {
+			if got := testutil.ToFloat64(m.DroppedSamples.WithLabelValues("d", tc.reason)); got != 7 {
 				t.Errorf("dropped{%s} = %v, want 7", tc.reason, got)
 			}
 			if tc.reason != "non_retryable" {
-				if got := testutil.ToFloat64(m.DroppedSamples.WithLabelValues("non_retryable")); got != 0 {
+				if got := testutil.ToFloat64(m.DroppedSamples.WithLabelValues("d", "non_retryable")); got != 0 {
 					t.Errorf("dropped{non_retryable} = %v, want 0", got)
 				}
 			}
@@ -673,8 +680,9 @@ func TestShardTryAdd(t *testing.T) {
 	cfg := rwCfg("http://unused.invalid", func(c *config.RemoteWriteConfig) {
 		c.Queue.MaxPendingSamples = 1
 	})
-	client := NewClient(cfg.URL, nil, time.Second, 1, time.Millisecond, 5*time.Millisecond, m, testLogger())
-	sh := newShard(0, cfg, client, nil, m, testLogger())
+	dm := destMetrics(m)
+	client := NewClient(cfg.URL, nil, time.Second, 1, time.Millisecond, 5*time.Millisecond, dm, testLogger())
+	sh := newShard(0, cfg, client, nil, dm, testLogger())
 
 	// Budget available: accepted, not congested.
 	s1 := seriesOf("ta", parser.Sample{Value: 1, Timestamp: 1})
@@ -687,7 +695,7 @@ func TestShardTryAdd(t *testing.T) {
 	if accepted, congested := sh.tryAdd(s2); accepted || !congested {
 		t.Fatalf("tryAdd = %v/%v, want refused/congested", accepted, congested)
 	}
-	if n := testutil.ToFloat64(m.DroppedSamples.WithLabelValues("queue_full")); n != 0 {
+	if n := testutil.ToFloat64(m.DroppedSamples.WithLabelValues("d", "queue_full")); n != 0 {
 		t.Errorf("queue_full counted %v on tryAdd, want 0 (counting happens on the bounded wait giving up)", n)
 	}
 
@@ -697,7 +705,7 @@ func TestShardTryAdd(t *testing.T) {
 	if accepted, congested := sh.tryAdd(s3); accepted || congested {
 		t.Fatalf("tryAdd = %v/%v, want refused/not congested with breaker open", accepted, congested)
 	}
-	if n := testutil.ToFloat64(m.DroppedSamples.WithLabelValues("breaker_open")); n != 1 {
+	if n := testutil.ToFloat64(m.DroppedSamples.WithLabelValues("d", "breaker_open")); n != 1 {
 		t.Errorf("breaker_open counted %v, want 1", n)
 	}
 
@@ -708,11 +716,11 @@ func TestShardTryAdd(t *testing.T) {
 	}
 	t.Cleanup(mon.cancel)
 	mon.allow.Store(false)
-	sh2 := newShard(1, cfg, client, mon, m, testLogger())
+	sh2 := newShard(1, cfg, client, mon, dm, testLogger())
 	if accepted, congested := sh2.tryAdd(s1); accepted || congested {
 		t.Fatalf("tryAdd = %v/%v, want refused/not congested with the gate closed", accepted, congested)
 	}
-	if n := testutil.ToFloat64(m.DroppedSamples.WithLabelValues("clock_skew")); n != 1 {
+	if n := testutil.ToFloat64(m.DroppedSamples.WithLabelValues("d", "clock_skew")); n != 1 {
 		t.Errorf("clock_skew counted %v, want 1", n)
 	}
 }

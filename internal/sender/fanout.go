@@ -5,6 +5,7 @@ import (
 	"sync"
 	"time"
 
+	"promwriter/internal/observation"
 	"promwriter/internal/parser"
 )
 
@@ -20,10 +21,11 @@ type destEgress interface {
 	Close(flushCtx context.Context)
 }
 
-// destState 持一个目的地及其等待上限。
+// destState 持一个目的地及其等待上限与指标句柄。
 type destState struct {
 	egress  destEgress
 	maxWait time.Duration
+	dm      *observation.DestMetrics
 }
 
 // Fanout 将 sink 的单一出口扇出到 N 个对称目的地：阶段一对全部目的
@@ -36,20 +38,22 @@ type Fanout struct {
 }
 
 // NewFanout 包装 N 个 Sender（每个目的地一个独立实例）。maxWait 取各
-// 条目的 queue.max_wait。
+// 条目的 queue.max_wait，指标句柄绑定各条目 name。
 func NewFanout(senders []*Sender) *Fanout {
 	dests := make([]*destState, len(senders))
 	for i, s := range senders {
 		dests[i] = &destState{
 			egress:  s,
 			maxWait: time.Duration(s.cfg.Queue.MaxWait),
+			dm:      s.dm,
 		}
 	}
 	return &Fanout{dests: dests}
 }
 
 // Add 两阶段扇出单个 series（见类型注释）。阶段二每次派生独立等待上
-// 限：父 ctx（scrape ctx 或 pool ctx）仍是总量界限。
+// 限：父 ctx（scrape ctx 或 pool ctx）仍是总量界限；实际等待耗时记
+// 入 promwriter_egress_wait_seconds，用于区分排水慢与吞吐不足。
 func (f *Fanout) Add(ctx context.Context, series parser.Series) bool {
 	ok := true
 	var congested []*destState
@@ -68,9 +72,11 @@ func (f *Fanout) Add(ctx context.Context, series parser.Series) bool {
 	// 阶段二（有界等待）：仅拥塞目的地，单次等待上限为 queue.max_wait。
 	for _, d := range congested {
 		wctx, cancel := context.WithTimeout(ctx, d.maxWait)
+		start := time.Now()
 		if !d.egress.Add(wctx, series) {
 			ok = false
 		}
+		d.dm.ObserveEgressWait(time.Since(start).Seconds())
 		cancel()
 	}
 	return ok

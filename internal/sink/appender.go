@@ -414,7 +414,9 @@ func (a *Appender) Rollback() {
 	}
 	a.finished = true
 	if a.nSample > 0 {
-		a.sink.metrics.DroppedSamples.WithLabelValues("scrape_rollback").Add(float64(a.nSample))
+		// Rolled back before the egress fanout: the drop belongs to no
+		// destination, hence the empty destination label.
+		a.sink.metrics.DroppedSamples.WithLabelValues(observation.DestNone, "scrape_rollback").Add(float64(a.nSample))
 	}
 	a.batch = nil
 	a.cur = nil

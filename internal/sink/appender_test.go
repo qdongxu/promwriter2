@@ -360,7 +360,7 @@ func TestRollbackDropsTailAndCounts(t *testing.T) {
 	_ = app.OnSample(lb("__name__", "m_b"), 2, 1, true, nil)
 	app.Rollback()
 
-	before := testutil.ToFloat64(e.metrics.DroppedSamples.WithLabelValues("scrape_rollback"))
+	before := testutil.ToFloat64(e.metrics.DroppedSamples.WithLabelValues(observation.DestNone, "scrape_rollback"))
 	if before != 2 {
 		t.Errorf("scrape_rollback drops = %v, want 2", before)
 	}

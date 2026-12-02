@@ -199,8 +199,9 @@ func TestFanoutReceiverOutageIsolated(t *testing.T) {
 	ok := httptest.NewServer(http.HandlerFunc(cs.handler))
 	defer ok.Close()
 
-	fastFail := func(url string) *config.RemoteWriteConfig {
+	fastFail := func(url, name string) *config.RemoteWriteConfig {
 		return rwCfg(url, func(c *config.RemoteWriteConfig) {
+			c.Name = name
 			c.Shards = 1
 			c.Queue.MaxPendingSamples = 8
 			c.Queue.MaxWait = model.Duration(50 * time.Millisecond)
@@ -218,11 +219,11 @@ func TestFanoutReceiverOutageIsolated(t *testing.T) {
 	// Separate metric registries per destination so the shared shard-label
 	// space does not collide (destination labels arrive in stage 3).
 	metricsA, metricsB := newTestMetrics(), newTestMetrics()
-	sA, err := New(fastFail(outage.URL), nil, metricsA, testLogger())
+	sA, err := New(fastFail(outage.URL, "a"), nil, metricsA, testLogger())
 	if err != nil {
 		t.Fatal(err)
 	}
-	sB, err := New(fastFail(ok.URL), nil, metricsB, testLogger())
+	sB, err := New(fastFail(ok.URL, "b"), nil, metricsB, testLogger())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -235,7 +236,7 @@ func TestFanoutReceiverOutageIsolated(t *testing.T) {
 			t.Fatal("destination A's breaker never opened")
 		}
 		fan.Add(context.Background(), seriesOf("warmup", parser.Sample{Value: float64(i), Timestamp: int64(i)}))
-		if testutil.ToFloat64(metricsA.BreakerOpen.WithLabelValues("0")) == 1 {
+		if testutil.ToFloat64(metricsA.BreakerOpen.WithLabelValues("a", "0")) == 1 {
 			break
 		}
 		time.Sleep(5 * time.Millisecond)
@@ -258,7 +259,7 @@ func TestFanoutReceiverOutageIsolated(t *testing.T) {
 			t.Errorf("sample %d delivered %d times at B, want exactly 1", i, delivered[100+float64(i)])
 		}
 	}
-	if n := testutil.ToFloat64(metricsA.DroppedSamples.WithLabelValues("breaker_open")); n < 1 {
+	if n := testutil.ToFloat64(metricsA.DroppedSamples.WithLabelValues("a", "breaker_open")); n < 1 {
 		t.Errorf("breaker_open drops at A = %v, want >= 1", n)
 	}
 }

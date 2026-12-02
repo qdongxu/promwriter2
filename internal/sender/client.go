@@ -47,14 +47,14 @@ type Client struct {
 	minBackoff time.Duration
 	maxBackoff time.Duration
 	rng        *rand.Rand
-	metrics    *observation.Metrics
+	dm         *observation.DestMetrics
 	logger     *slog.Logger
 }
 
 // NewClient creates the RW2 HTTP client. A non-positive timeout falls back
 // to 30s so a zero value can never produce an already-expired attempt
 // context (config validation normally guarantees this).
-func NewClient(url string, headers map[string]string, timeout time.Duration, attempts int, minBackoff, maxBackoff time.Duration, metrics *observation.Metrics, logger *slog.Logger) *Client {
+func NewClient(url string, headers map[string]string, timeout time.Duration, attempts int, minBackoff, maxBackoff time.Duration, dm *observation.DestMetrics, logger *slog.Logger) *Client {
 	if timeout <= 0 {
 		timeout = 30 * time.Second
 	}
@@ -74,7 +74,7 @@ func NewClient(url string, headers map[string]string, timeout time.Duration, att
 		minBackoff: minBackoff,
 		maxBackoff: maxBackoff,
 		rng:        rand.New(rand.NewPCG(rand.Uint64(), rand.Uint64())),
-		metrics:    metrics,
+		dm:         dm,
 		logger:     logger,
 	}
 }
@@ -129,9 +129,9 @@ func (c *Client) Send(ctx context.Context, body []byte, samples int) (bool, erro
 
 		switch {
 		case resp.StatusCode >= 200 && resp.StatusCode < 300:
-			c.metrics.SentRequests.Inc()
-			c.metrics.SentSamples.Add(float64(samples))
-			c.metrics.SentBytes.Add(float64(len(body)))
+			c.dm.IncSentRequests()
+			c.dm.AddSentSamples(float64(samples))
+			c.dm.AddSentBytes(float64(len(body)))
 			return true, nil
 		case resp.StatusCode == http.StatusTooManyRequests:
 			if ra := parseRetryAfter(resp.Header.Get("Retry-After")); ra > 0 {
@@ -140,7 +140,7 @@ func (c *Client) Send(ctx context.Context, body []byte, samples int) (bool, erro
 			c.logger.Warn("remote write throttled (429)", "attempt", attempt+1, "retry_after", resp.Header.Get("Retry-After"))
 		case resp.StatusCode >= 400 && resp.StatusCode < 500:
 			reason := dropReason(rejectBody)
-			c.metrics.DroppedSamples.WithLabelValues(reason).Add(float64(samples))
+			c.dm.AddDrop(reason, float64(samples))
 			c.logger.Error("remote write rejected; batch dropped",
 				"status", resp.StatusCode, "samples", samples, "reason", reason,
 				"detail", snippet(rejectBody))
@@ -150,7 +150,7 @@ func (c *Client) Send(ctx context.Context, body []byte, samples int) (bool, erro
 		}
 	}
 
-	c.metrics.DroppedSamples.WithLabelValues("retries_exhausted").Add(float64(samples))
+	c.dm.AddDrop("retries_exhausted", float64(samples))
 	c.logger.Error("remote write retries exhausted; batch dropped",
 		"url", c.url, "attempts", c.attempts, "samples", samples)
 	return false, nil
