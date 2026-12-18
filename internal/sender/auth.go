@@ -12,9 +12,8 @@ import (
 )
 
 // authHeaderFromConfig resolves the configured auth options into a single
-// Authorization header value ("Bearer …" / "Basic …" / custom type).
-// File-based credentials are read once per pipeline build (start or reload).
-// Returns "" when no auth is configured.
+// Authorization header value ("Bearer …" / "Basic …" / custom type);
+// returns "" when no auth is configured.
 func authHeaderFromConfig(cfg *config.RemoteWriteConfig) (string, error) {
 	if cfg == nil {
 		return "", nil
@@ -103,11 +102,8 @@ func readCredentialFile(path string) (string, error) {
 	return strings.TrimSpace(string(b)), nil
 }
 
-// receiverHeaders resolves the per-request header map for the remote write
-// receiver: the configured headers plus the resolved Authorization header
-// (if any). The sender shards, the clock monitor's probes, and the clock
-// lane all derive their requests from it. Credential files are read once
-// per call (pipeline build).
+// receiverHeaders resolves the per-request header map for the receiver:
+// the configured headers plus the resolved Authorization header (if any).
 func receiverHeaders(cfg *config.RemoteWriteConfig) (map[string]string, error) {
 	authHeader, err := authHeaderFromConfig(cfg)
 	if err != nil {

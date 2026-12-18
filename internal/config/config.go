@@ -4,10 +4,10 @@
 package config
 
 import (
+	"github.com/VictoriaMetrics/VictoriaMetrics/lib/promrelabel"
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/prometheus/config"
 	"github.com/prometheus/prometheus/model/labels"
-	"github.com/VictoriaMetrics/VictoriaMetrics/lib/promrelabel"
 )
 
 // Config is the top-level promwriter configuration.
@@ -37,10 +37,9 @@ type GlobalConfig struct {
 }
 
 // ScrapeConfig embeds the full Prometheus scrape config (decoded with the
-// reference decoder, including its defaults and validation) and adds the
-// VictoriaMetrics relabel extensions. The VM relabel rules live in
-// RelabelConfigs/MetricRelabelConfigs; the embedded Prometheus struct has its
-// own RelabelConfigs left nil (see load.go's node surgery).
+// reference decoder, including its defaults and validation) plus the
+// VictoriaMetrics relabel extensions; the embedded Prometheus relabel
+// fields stay nil (node surgery in load.go).
 type ScrapeConfig struct {
 	config.ScrapeConfig `yaml:",inline"`
 
@@ -49,11 +48,9 @@ type ScrapeConfig struct {
 
 	// EnableZstd advertises zstd in Accept-Encoding (gzip kept as the
 	// q-degraded fallback) and decodes Content-Encoding: zstd responses.
-	// Defaults to true: an absent YAML key keeps it on, an explicit false
-	// opts out. The advertisement takes effect only together with
-	// enable_compression; with compression off no Accept-Encoding
-	// preference is sent, and a zstd reply from a target that ignores
-	// that is still decoded.
+	// Defaults to true; an explicit false is the only opt-out. The
+	// advertisement takes effect only together with enable_compression,
+	// while a zstd reply is decoded regardless.
 	EnableZstd bool `yaml:"enable_zstd,omitempty"`
 
 	// ParsedRelabelConfigs is the compiled target-relabel ruleset.

@@ -7,45 +7,29 @@ import (
 )
 
 // DestNone is the destination label value for drops that occur before the
-// egress fanout (scrape_rollback): they belong to no destination.
+// egress fanout; they belong to no destination.
 const DestNone = ""
 
-// Metrics holds all promwriter_* metrics. They are registered on the local
-// registry served at /metrics; they never enter the remote write stream.
-//
-// The sender-domain metrics carry a destination label (the remote_write
-// entry name); report them through a DestMetrics handle obtained via
-// ForDestination so the label cannot be forgotten. The scrape-domain
-// metrics describe fetching and are destination-agnostic.
+// Metrics holds all promwriter_* metrics, registered on the local registry
+// served at /metrics; they never enter the remote write stream. The
+// sender-domain metrics carry a destination label; report them through a
+// DestMetrics handle from ForDestination so the label cannot be forgotten.
 type Metrics struct {
-	// DroppedSamples counts samples dropped by the lossy pipeline.
-	// destination: entry name, or DestNone for pre-fanout drops.
-	// reason: queue_full | breaker_open | clock_skew | non_retryable |
-	// out_of_order | duplicate | retries_exhausted | scrape_rollback.
+	// DroppedSamples counts dropped samples by destination and reason.
 	DroppedSamples *prometheus.CounterVec
-	// SentSamples counts samples successfully delivered via RW2, by
-	// destination.
+	// SentSamples counts delivered samples by destination.
 	SentSamples *prometheus.CounterVec
-	// SentBytes counts request body bytes (snappy-compressed) successfully
-	// delivered, by destination.
+	// SentBytes counts delivered request body bytes by destination.
 	SentBytes *prometheus.CounterVec
-	// SentRequests counts RW2 requests successfully delivered (2xx), by
-	// destination.
+	// SentRequests counts delivered RW2 requests by destination.
 	SentRequests *prometheus.CounterVec
-	// ShardQueueLength is the current number of pending samples per
-	// destination and shard (queued series + batched, not yet delivered).
+	// ShardQueueLength is the pending-sample count per destination and shard.
 	ShardQueueLength *prometheus.GaugeVec
-	// BreakerOpen is the circuit breaker state per destination and shard
-	// (1 = open: the remote is considered failing, data is dropped fail
-	// fast).
+	// BreakerOpen is the breaker state per destination and shard (1 = open).
 	BreakerOpen *prometheus.GaugeVec
-	// FlushDuration measures shard flushes (batch build + HTTP send incl.
-	// retries), by destination.
+	// FlushDuration measures shard flushes by destination.
 	FlushDuration *prometheus.HistogramVec
-	// EgressWait measures the egress fanout's bounded second-phase wait per
-	// congested destination: sustained values near queue.max_wait with
-	// queue_full drops indicate throughput shortage, low values with no
-	// drops indicate slow-but-healthy draining.
+	// EgressWait measures the egress fanout's bounded wait per destination.
 	EgressWait *prometheus.HistogramVec
 	// ScrapeDuration measures scrape cycles per job.
 	ScrapeDuration *prometheus.HistogramVec
@@ -104,9 +88,8 @@ func New(reg prometheus.Registerer) *Metrics {
 }
 
 // DestMetrics binds the sender-domain metrics to one destination label
-// value (the remote_write entry name). Shards, clients and the egress
-// fanout report through it; the underlying vectors stay process-wide in
-// Metrics. A nil DestMetrics silently disables reporting (test use).
+// value; shards, clients and the egress fanout report through it. A nil
+// DestMetrics silently disables reporting (test use).
 type DestMetrics struct {
 	dest string
 	m    *Metrics

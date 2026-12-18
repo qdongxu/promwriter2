@@ -24,8 +24,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
-	// 注册 promhttp 的 zstd 扩展（client_golang v1.21 起 opt-in）：
-	// /metrics 端点对声明 zstd 的抓取方提供 zstd 响应（SpeedFastest 级）。
+	// 注册 promhttp 的 zstd 扩展：/metrics 对声明 zstd 的抓取方提供 zstd 响应。
 	_ "github.com/prometheus/client_golang/prometheus/promhttp/zstd"
 
 	"promwriter/internal/config"
@@ -45,10 +44,7 @@ var (
 const gracefulFlushDefault = 15 * time.Second
 
 func main() {
-	// 使用私有 FlagSet，而非默认 flag.CommandLine：VM 的 promrelabel 传递依赖
-	// （lib/logger、lib/bytesutil→lib/filestream、lib/fs、lib/buildinfo 等）会在包
-	// init 时向默认注册表注册它们自己的旗标（-version、-logger*、-fs.*…）。
-	// 私有 FlagSet 保证这些旗标不出现在 -h 输出中、也不会被解析。
+	// 私有 FlagSet：VM 传递依赖会在包 init 时向默认注册表注册自己的旗标，私有集避免其进入 -h 与解析。
 	fs := flag.NewFlagSet("promwriter", flag.ExitOnError)
 	configFile := fs.String("config.file", "promwriter.yml", "配置文件路径")
 	httpListen := fs.String("http.listen", ":9199", "自观测 HTTP 监听地址（/metrics、/-/healthy、/-/ready）")
@@ -91,17 +87,11 @@ func newLogger(level string) *slog.Logger {
 // errReloadFatal 标记“旧管线已无法恢复”的 reload 失败：进程只能退出。
 var errReloadFatal = errors.New("fatal reload error")
 
-// pipeline 持有一版管线（sender/sink/pools + discovery 消费者）。
-// discovery.Manager 是进程级单例，不随管线重建（与 Prometheus reload 语义一致，
-// 也避免 SD 指标二次注册）；每版管线有自己的 ctx：取消即停消费者并中止在途抓取。
-// clockMon 是本版管线的时钟探测（含门控状态），clockSink 是内部
-// promwriter-clock job 的旁路出口（见 buildPipeline）；二者在 clock check
-// 关闭时为 nil。
 type pipeline struct {
 	cfg       *config.Config
 	sender    *sender.Fanout
 	sink      *sink.Sink
-	disc      *discovery.Manager // 引用，用于 fallback 时回滚 ApplyConfig
+	disc      *discovery.Manager
 	pools     map[string]*scrape.Pool
 	clockMon  *sender.ClockMonitor
 	clockSink *sink.Sink
@@ -115,11 +105,10 @@ func (r *pipeline) stop(flushCtx context.Context, logger *slog.Logger, emitStale
 	r.pools = map[string]*scrape.Pool{}
 	r.mu.Unlock()
 
-	// 取消管线 ctx：停 discovery 消费者、中止在途抓取（失败侧 Rollback）。
+	// 取消管线 ctx：停 discovery 消费者、中止在途抓取。
 	r.cancel()
 
-	// 停抓取循环（staleness 标记经 sender 队列送出），再关 sender
-	// （flush 窗口内冲刷），最后停时钟探测。
+	// 停止顺序：抓取循环 → sender（flush 窗口冲刷）→ 时钟探测。
 	for _, p := range pools {
 		p.Stop(emitStaleness)
 	}
@@ -151,8 +140,7 @@ func run(configFile, httpListen string, logger *slog.Logger) error {
 	signal.Notify(sigterm, syscall.SIGINT, syscall.SIGTERM)
 
 	// ---- HTTP（/metrics、/-/healthy、/-/ready、/-/reload、/-/clock）----
-	// clockSrc 持有当前管线的时钟监视器：/-/clock 每次请求时读取，
-	// reload 重建管线后无需重启 HTTP 服务器即可切换到新监视器。
+	// clockSrc 持有当前管线的时钟监视器，reload 重建管线后原子切换。
 	ready := make(chan struct{})
 	reloadCh := make(chan chan error)
 	clockSrc := &atomic.Pointer[sender.ClockMonitor]{}
@@ -219,8 +207,7 @@ func run(configFile, httpListen string, logger *slog.Logger) error {
 		case <-sigterm:
 			logger.Info("shutting down")
 			rt.mu.Lock()
-			// 停机冲刷窗口取各条目的最大值：窗口最长的目的地决定
-			// 全部目的地的等待上限（并行冲刷，见设计文档 8.1）。
+			// 冲刷窗口取各条目的最大值（并行冲刷，设计文档 8.1）。
 			flushWindow := time.Duration(0)
 			for _, rw := range rt.cfg.RemoteWrite {
 				if d := time.Duration(rw.FlushOnShutdown); d > flushWindow {
@@ -288,8 +275,7 @@ func reload(rt **pipeline, dm *discovery.Manager, configFile, httpListen string,
 	return nil
 }
 
-// logConfigWarnings 输出加载期非致命诊断（旧单映射格式的 deprecation
-// 警告等），启动与 reload 各输出一次。
+// logConfigWarnings 输出加载期非致命诊断，启动与 reload 各输出一次。
 func logConfigWarnings(cfg *config.Config, logger *slog.Logger) {
 	for _, w := range cfg.Warnings {
 		logger.Warn(w)
@@ -302,13 +288,7 @@ func logConfigWarnings(cfg *config.Config, logger *slog.Logger) {
 func buildPipeline(cfg *config.Config, dm *discovery.Manager, parent context.Context, metrics *observation.Metrics, logger *slog.Logger, clockSrc *atomic.Pointer[sender.ClockMonitor]) (*pipeline, error) {
 	ctx, cancel := context.WithCancel(parent)
 
-	// 时钟旁路：内部 promwriter-clock job 专用出口，绕过队列与门控。
-	// clock check 关闭时三者均为 nil（InjectClockJob 未注入该 job，
-	// 旁路分支不会触发）。
-	//
-	// 时钟检查为全局单例：ClockMonitor 持全部目的地的探测端点逐周期
-	// 轮询（首个成功读数生效，门控全局共享）；ClockLane 每目的地一条，
-	// 时钟序列同步扇出送达全部目的地（设计 7 节）。
+	// 时钟旁路：内部 promwriter-clock job 的专用出口，绕过队列与门控（设计 7 节）。
 	if len(cfg.RemoteWrite) == 0 {
 		cancel()
 		return nil, fmt.Errorf("sender: remote_write needs at least one entry")
@@ -335,8 +315,7 @@ func buildPipeline(cfg *config.Config, dm *discovery.Manager, parent context.Con
 		clockSink = sink.NewSink(sender.NewClockLaneFanout(lanes), cfg.Global.ExternalLabels, metrics, logger)
 	}
 
-	// 每目的地一个对称的 Sender（独立分片队列/熔断/Client/认证），
-	// 共享全局 ClockMonitor 的门控；Fanout 以两阶段扇出注入 sink。
+	// 每目的地一个对称的 Sender，共享全局 ClockMonitor 的门控。
 	senders := make([]*sender.Sender, len(cfg.RemoteWrite))
 	for i, rw := range cfg.RemoteWrite {
 		sd, err := sender.New(rw, clockMon, metrics, logger.With("destination", rw.Name))
@@ -355,8 +334,7 @@ func buildPipeline(cfg *config.Config, dm *discovery.Manager, parent context.Con
 
 	rt := &pipeline{cfg: cfg, sender: fan, sink: sk, disc: dm, clockMon: clockMon, clockSink: clockSink, pools: map[string]*scrape.Pool{}, cancel: cancel}
 
-	// discovery → targets → pools（管线 ctx 取消后消费者退出；SyncCh 本身
-	// 属于进程级 discovery manager，保持打开）。
+	// discovery → targets → pools；管线 ctx 取消后消费者退出，SyncCh 保持打开。
 	go func() {
 		for {
 			select {
@@ -375,9 +353,7 @@ func buildPipeline(cfg *config.Config, dm *discovery.Manager, parent context.Con
 					}
 					pool, ok := rt.pools[jobName]
 					if !ok {
-						// 内部时钟 job 走旁路出口；clock check 关闭时
-						// clockSink 为 nil，同名用户 job（此时允许存在）
-						// 走主出口。
+						// 内部时钟 job 走旁路出口；clockSink 为 nil 时同名用户 job 走主出口。
 						jobSink := rt.sink
 						if jobName == config.ClockJobName && rt.clockSink != nil {
 							jobSink = rt.clockSink
@@ -398,9 +374,7 @@ func buildPipeline(cfg *config.Config, dm *discovery.Manager, parent context.Con
 		}
 	}()
 
-	// 时钟探测最后启动：此后不再有失败路径，无泄漏风险；停止顺序由
-	// pipeline.stop 保证（pools → sender → monitor）。启动前 allow=false
-	// （UNKNOWN），首个成功探测放行前主出口保持丢弃。
+	// 最后启动时钟探测：此后无失败路径；首个成功探测放行前主出口保持丢弃。
 	if clockMon != nil {
 		go clockMon.Run()
 		clockSrc.Store(clockMon)
@@ -418,8 +392,7 @@ func (r *pipeline) scrapeConfig(jobName string) (*config.ScrapeConfig, bool) {
 	return nil, false
 }
 
-// startHTTP 启动自观测服务器。clockSrc 持有当前管线的时钟监视器；
-// reload 重建管线后原子切换，无需重启 HTTP 服务器。
+// startHTTP 启动自观测服务器；clockSrc 供 /-/clock 读取当前管线的时钟监视器。
 func startHTTP(listen string, reg *prometheus.Registry, ready <-chan struct{}, reloadCh chan chan error, clockSrc *atomic.Pointer[sender.ClockMonitor], logger *slog.Logger) *http.Server {
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{}))
@@ -427,10 +400,8 @@ func startHTTP(listen string, reg *prometheus.Registry, ready <-chan struct{}, r
 		w.WriteHeader(http.StatusOK)
 		fmt.Fprintln(w, "promwriter is healthy")
 	})
-	// /-/clock 由内部 promwriter-clock job 抓取（也供人工诊断）：
-	// 输出 promwriter_clock_deviation_seconds（|偏差|，绝对值），
-	// 时间戳为探测对端的服务器时钟（毫秒）。首次成功探测之前仅输出
-	// HELP/TYPE 头，无样本行。clock check 关闭时同理（恒无样本行）。
+	// /-/clock 输出 promwriter_clock_deviation_seconds（偏差绝对值，时间戳为
+	// 对端服务器时钟）；首次成功探测前仅有 HELP/TYPE 头。
 	mux.HandleFunc("/-/clock", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 		fmt.Fprintf(w, "# HELP %s %s\n", sender.ClockDeviationMetric, sender.ClockDeviationHelp)

@@ -14,9 +14,8 @@ import (
 // job. A user configuration that already uses this name is rejected.
 const ClockJobName = "promwriter-clock"
 
-// ClockMetricsPath is the self-observation endpoint the clock job scrapes.
-// It is served by main's HTTP server and exposes exactly one series,
-// promwriter_clock_deviation_seconds, carrying the receiver's timestamp.
+// ClockMetricsPath is the self-observation endpoint the clock job scrapes;
+// it serves exactly one series, promwriter_clock_deviation_seconds.
 const ClockMetricsPath = "/-/clock"
 
 // InjectClockJob appends the internal clock job when clock_check is
@@ -25,14 +24,10 @@ const ClockMetricsPath = "/-/clock"
 // receiver through the ordinary scrape machinery (job, instance, external
 // labels, relabeling) and the dedicated ungated clock egress lane. listen
 // is the -http.listen address, normalized for local scraping (":9199"
-// becomes "localhost:9199"). No job is injected when clock check is
-// disabled.
-//
-// clock_check's labels / relabel_configs / metric_relabel_configs are
-// carried by the injected job as the ordinary ScrapeConfig fields, so
-// their syntax (same VM decoder) and semantics (same execution paths)
-// match ordinary scrape jobs exactly. The job_name remains reserved: the
-// customization entry is clock_check, never scrape_configs.
+// becomes "localhost:9199"). clock_check's labels and relabel rules are
+// carried by the injected job as ordinary ScrapeConfig fields, so their
+// syntax and execution paths match ordinary scrape jobs exactly; the
+// job_name stays reserved.
 func (c *Config) InjectClockJob(listen string) error {
 	if c.ClockCheck == nil || !c.ClockCheck.IsEnabled() {
 		return nil
@@ -49,8 +44,8 @@ func (c *Config) InjectClockJob(listen string) error {
 		interval = defaultClockInterval
 	}
 	// The endpoint answers from memory; the global timeout applies, capped
-	// to the interval (a short probe interval must not leave the scrape
-	// waiting longer than its own period).
+	// to the interval so a short probe period never waits longer than
+	// itself.
 	timeout := c.Global.ScrapeTimeout
 	if timeout <= 0 || timeout > interval {
 		timeout = interval
@@ -61,11 +56,9 @@ func (c *Config) InjectClockJob(listen string) error {
 		addr = "localhost" + addr
 	}
 
-	// clock_check's label machinery is carried by the injected job as the
-	// ordinary ScrapeConfig fields, so the exact same code paths execute:
-	// static group labels merge in discovery, ParsedRelabelConfigs drives
-	// target relabeling, ParsedMetricRelabelConfigs drives sample
-	// relabeling, and external labels are applied by the clock sink.
+	// clock_check's label machinery rides on the injected job's ordinary
+	// ScrapeConfig fields, so the same discovery and relabel code paths
+	// execute; external labels are applied by the clock sink.
 	clk := c.ClockCheck
 	static := model.LabelSet{}
 	for k, v := range clk.Labels {

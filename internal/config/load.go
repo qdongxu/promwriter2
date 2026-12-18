@@ -4,10 +4,10 @@ import (
 	"fmt"
 	"os"
 
-	promconfig "github.com/prometheus/prometheus/config"
 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/promrelabel"
-	vmyaml "gopkg.in/yaml.v2"
+	promconfig "github.com/prometheus/prometheus/config"
 	goyaml "go.yaml.in/yaml/v2"
+	vmyaml "gopkg.in/yaml.v2"
 )
 
 // Load reads and validates the configuration file.
@@ -25,22 +25,13 @@ func Load(filename string) (*Config, error) {
 
 // LoadBytes parses and validates configuration from raw YAML.
 //
-// scrape_configs entries and the top-level clock_check section need "node
-// surgery": the VictoriaMetrics relabel extensions (relabel_configs /
-// metric_relabel_configs) are not valid fields of the corresponding strict
-// decoders, so each node is first parsed into an ordered generic map; the
-// VM keys are split off; the remainder is re-serialized and strictly
-// decoded by the reference decoder (keeping all of its defaults and
-// validation), while the split-off keys are decoded by the VictoriaMetrics
-// decoder. The embedded Prometheus ScrapeConfig.RelabelConfigs is
-// therefore always nil, and target/metric relabeling is performed
-// exclusively by the VM engine.
-//
-// remote_write accepts the list format (one entry per destination; the
-// Prometheus upstream form) and the deprecated single-mapping form. The
-// legacy form is converted to a single entry named "default", and its
-// nested clock_check is lifted to the top-level key; use of the legacy
-// form is reported through Config.Warnings.
+// scrape_configs entries and clock_check need "node surgery": the
+// VictoriaMetrics relabel keys are split off, the remainder is strictly
+// decoded by the reference decoder (keeping its defaults and validation)
+// and the split keys by the VM decoder. remote_write accepts the list
+// format and the deprecated single-mapping form, which is converted to one
+// entry with its nested clock_check lifted to the top level (warning
+// recorded via Config.Warnings).
 func LoadBytes(data []byte) (*Config, error) {
 	var raw struct {
 		Global        *GlobalConfig     `yaml:"global,omitempty"`
@@ -111,10 +102,8 @@ func LoadBytes(data []byte) (*Config, error) {
 	return cfg, nil
 }
 
-// decodeRemoteWriteMap decodes the deprecated single-mapping remote_write
-// form. A nested clock_check is split off (the key moved to the top level)
-// and returned with its presence flag for lifting; the entry defaults its
-// name to "default".
+// decodeRemoteWriteMap decodes the deprecated single-mapping form, splitting
+// off a nested clock_check for lifting; the entry name defaults to "default".
 func decodeRemoteWriteMap(m map[interface{}]interface{}) (*RemoteWriteConfig, interface{}, bool, error) {
 	clockRaw, clockPresent := m["clock_check"]
 	delete(m, "clock_check")
@@ -133,10 +122,8 @@ func decodeRemoteWriteMap(m map[interface{}]interface{}) (*RemoteWriteConfig, in
 	return rw, clockRaw, clockPresent, nil
 }
 
-// decodeRemoteWriteList decodes the list-form remote_write entries. Each
-// entry is a plain mapping decoded strictly into RemoteWriteConfig; a
-// clock_check key inside an entry is rejected because the key moved to
-// the top level.
+// decodeRemoteWriteList decodes the list-form entries; a clock_check key
+// inside an entry is rejected (the key moved to the top level).
 func decodeRemoteWriteList(items []interface{}) ([]*RemoteWriteConfig, error) {
 	entries := make([]*RemoteWriteConfig, 0, len(items))
 	for i, item := range items {
@@ -160,15 +147,11 @@ func decodeRemoteWriteList(items []interface{}) ([]*RemoteWriteConfig, error) {
 	return entries, nil
 }
 
-// decodeClockCheck performs the node surgery on a clock_check section.
-// The section arrives as goyaml.MapSlice (top-level key) or
-// map[interface{}]interface{} (lifted from the legacy nested remote_write
-// mapping); both are normalized to the plain map form. The VM relabel keys
-// (relabel_configs / metric_relabel_configs) are split off and decoded by
-// the same decodeVMRelabels path as ordinary scrape jobs, so clock_check
-// relabel rules accept exactly the same syntax and carry exactly the same
-// semantics. A nil raw value (absent or explicit null) yields nil; the
-// caller materializes the default section.
+// decodeClockCheck performs the node surgery on a clock_check section,
+// normalizing MapSlice and plain-map forms. The VM relabel keys are split
+// off and decoded by the same path as scrape jobs, so relabel rules accept
+// identical syntax and semantics. A nil raw value yields nil; the caller
+// materializes the default section.
 func decodeClockCheck(raw interface{}) (*ClockCheckConfig, error) {
 	if raw == nil {
 		return nil, nil
@@ -245,16 +228,15 @@ func decodeScrapeConfig(ms goyaml.MapSlice) (*ScrapeConfig, error) {
 			metricRelabelRaw = item.Value
 			continue
 		case "enable_zstd":
-			// A promwriter extension; the strict reference decoder must
-			// not see it, so it is pruned here and decoded below.
+			// promwriter extension; prune before the strict reference decode.
 			zstdRaw = item.Value
 			continue
 		}
 		pruned = append(pruned, item)
 	}
 
-	// Decode the Prometheus part with the reference decoder (strict, with
-	// ScrapeConfig defaults applied by its UnmarshalYAML).
+	// Decode the Prometheus part with the reference strict decoder (its
+	// UnmarshalYAML applies defaults).
 	promBytes, err := goyaml.Marshal(pruned)
 	if err != nil {
 		return nil, fmt.Errorf("re-serializing scrape config: %w", err)
@@ -263,13 +245,11 @@ func decodeScrapeConfig(ms goyaml.MapSlice) (*ScrapeConfig, error) {
 	if err := goyaml.UnmarshalStrict(promBytes, &sc.ScrapeConfig); err != nil {
 		return nil, fmt.Errorf("decoding scrape config: %w", err)
 	}
-	// relabel_configs/metric_relabel_configs were pruned; make sure the
-	// reference decoder never sees VM rules.
+	// relabel keys were pruned; the reference decoder must never see VM rules.
 	sc.ScrapeConfig.RelabelConfigs = nil
 	sc.ScrapeConfig.MetricRelabelConfigs = nil
 
-	// enable_zstd is a plain boolean promwriter extension, defaulting to
-	// true; an explicit false is the only opt-out.
+	// enable_zstd defaults to true; an explicit false is the only opt-out.
 	if zstdRaw != nil {
 		b, ok := zstdRaw.(bool)
 		if !ok {
@@ -322,9 +302,8 @@ func decodeVMRelabels(raw interface{}) ([]*promrelabel.RelabelConfig, error) {
 	return rcs, nil
 }
 
-// normalizeYAML converts go.yaml.in/yaml/v2 MapSlice/map[interface{}]interface{}
-// trees produced by the first decode pass into the plain map form understood
-// by gopkg.in/yaml.v2, recursively. Sequences and scalars pass through.
+// normalizeYAML converts go.yaml.in/yaml/v2 trees into the plain map form
+// understood by gopkg.in/yaml.v2, recursively.
 func normalizeYAML(v interface{}) interface{} {
 	switch x := v.(type) {
 	case goyaml.MapSlice:
@@ -418,9 +397,8 @@ func (c *Config) finalize() error {
 		urls[rw.URL] = struct{}{}
 	}
 
-	// Materialize the clock_check section so downstream consumers
-	// (InjectClockJob, the clock monitor) always see a finalized non-nil
-	// section; an absent section means enabled (see IsEnabled).
+	// Materialize clock_check so downstream consumers always see a non-nil
+	// finalized section; an absent section means enabled (see IsEnabled).
 	if c.ClockCheck == nil {
 		c.ClockCheck = &ClockCheckConfig{}
 	}
@@ -429,8 +407,8 @@ func (c *Config) finalize() error {
 }
 
 // setDefaultScrapeConfig propagates global scrape settings into a scrape
-// config, mirroring the reference semantics: interval defaults to global,
-// timeout defaults to global but is capped to the interval.
+// config: interval defaults to global, timeout defaults to global but is
+// capped to the interval.
 func setDefaultScrapeConfig(sc *promconfig.ScrapeConfig, g GlobalConfig) error {
 	if sc.ScrapeInterval == 0 {
 		sc.ScrapeInterval = g.ScrapeInterval

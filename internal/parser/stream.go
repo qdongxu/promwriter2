@@ -29,23 +29,20 @@ const (
 // order. The labels.Labels and *Exemplar values passed to OnSample are only
 // valid until the callback returns; keepers must copy what they retain.
 type Callbacks struct {
-	// OnSample is called once per sample line. lset always contains the
-	// __name__ label plus the exposition labels, sorted. ts is the resolved
-	// timestamp (exposed one if present, otherwise the scrape defaultTS);
-	// hasTS reports whether the exposition carried an explicit timestamp.
-	// An error aborts parsing (mirrors the strict failure semantics of the
-	// reference parser: the whole scrape is rolled back by the caller).
+	// OnSample is called once per sample line. lset always contains __name__
+	// plus the exposition labels, sorted; ts is the exposed timestamp when
+	// present, otherwise the scrape defaultTS, with hasTS reporting which;
+	// exemplar may be nil. An error aborts parsing (strict reference
+	// semantics: the caller rolls back the whole scrape).
 	OnSample func(lset labels.Labels, v float64, ts int64, hasTS bool, exemplar *Exemplar) error
-	// OnMetadata is called when a HELP/TYPE/UNIT comment is parsed, in body
-	// order. A family may receive up to three callbacks (one per comment);
-	// the receiver merges them. Streaming mid-scrape flushes can therefore
-	// only attach metadata that appeared before the samples it carries.
+	// OnMetadata is called per HELP/TYPE/UNIT comment in body order; a
+	// family may receive up to three callbacks and the receiver merges
+	// them, so a mid-scrape flush can only attach metadata seen so far.
 	OnMetadata func(name string, md Metadata)
 }
 
-// maxLineLen caps a single logical line. Exposition lines are normally short;
-// pathological label values are guarded by this limit so that a single
-// unbounded line cannot grow the long-line buffer without control.
+// maxLineLen caps a single logical line, guarding the long-line buffer
+// against unbounded label values.
 const maxLineLen = 16 << 20 // 16 MiB
 
 // StreamParser parses an exposition body incrementally.
@@ -81,8 +78,8 @@ func NewStream(r io.Reader, f Format, defaultTS int64) *StreamParser {
 }
 
 // Parse consumes the stream and drives the callbacks. A malformed line makes
-// Parse return an error; everything parsed before belongs to the caller (the
-// scrape layer decides whether the partial data survives or is rolled back).
+// Parse return an error; data parsed before it belongs to the caller (the
+// scrape layer decides whether partial data survives or is rolled back).
 func (sp *StreamParser) Parse(cb Callbacks) error {
 	for !sp.sawEOF {
 		line, err := sp.readLine()
@@ -122,8 +119,7 @@ func (sp *StreamParser) readLine() ([]byte, error) {
 func (sp *StreamParser) processLine(raw []byte, cb Callbacks) error {
 	sp.lineNum++
 	line := raw
-	// ReadSlice returns lines including the '\n' delimiter; strip the
-	// terminator and an optional preceding '\r' (CRLF bodies).
+	// Strip the '\n' terminator and an optional preceding '\r' (CRLF).
 	if n := len(line); n > 0 && line[n-1] == '\n' {
 		line = line[:n-1]
 		if n = len(line); n > 0 && line[n-1] == '\r' {
@@ -194,9 +190,8 @@ func parseHelpRest(rest string) (string, string, error) {
 		return "", "", fmt.Errorf("missing metric name")
 	}
 	name := rest[st:i]
-	// The help text is the remainder of the line; leading blanks after the
-	// metric name are separators, trailing blanks are kept (reference
-	// parser behaviour).
+	// Help text: leading blanks after the name are separators, trailing
+	// blanks are kept (reference behavior).
 	text := strings.TrimLeft(rest[i:], " \t")
 	return name, unescapeHelp(text), nil
 }
@@ -280,8 +275,7 @@ func (sp *StreamParser) parseSampleLine(s string, i int, cb Callbacks) error {
 	var err error
 
 	// Metric name: legacy bare name, bare quoted name, or the OpenMetrics
-	// form where the quoted name is the first element inside the label
-	// braces ({"quoted.name",label="v"}).
+	// quoted name as the first element inside the braces.
 	brace := false
 	if s[i] == '{' {
 		brace = true
@@ -368,7 +362,7 @@ func (sp *StreamParser) parseSampleLine(s string, i int, cb Callbacks) error {
 			return fmt.Errorf("line %d: unexpected trailing data after sample", sp.lineNum)
 		}
 		// An exemplar without its own timestamp defaults to the sample's
-		// timestamp; if the sample lacks one, that is the scrape default.
+		// timestamp (or the scrape default when the sample lacks one).
 		sampleEffTS := ts
 		if !hasTS {
 			sampleEffTS = sp.defaultTS

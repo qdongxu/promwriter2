@@ -24,8 +24,7 @@ const contentType = "application/x-protobuf;proto=io.prometheus.write.v2.Request
 // remoteWriteVersion is the RW2 protocol version header (reserved).
 const remoteWriteVersion = "2.0.0"
 
-// retryAfterCap bounds the Retry-After duration we are willing to honor (a
-// single shard worker must not stall for minutes).
+// retryAfterCap bounds the Retry-After duration we honor (a shard worker must not stall for minutes).
 const retryAfterCap = 60 * time.Second
 
 // Version is injected by main at startup (build-time version string).
@@ -34,10 +33,7 @@ var Version = "dev"
 func userAgent() string { return "promwriter/" + Version }
 
 // Client posts snappy-compressed RW2 request bodies with the spec's retry
-// semantics: 4xx (except 429) are non-retryable (dropped), 429 respects
-// Retry-After, 5xx and network errors retry with exponential backoff and
-// jitter, exhausted attempts are dropped. A batch is never re-split between
-// attempts.
+// semantics; a batch is never re-split between attempts.
 type Client struct {
 	url        string
 	headers    map[string]string
@@ -51,9 +47,8 @@ type Client struct {
 	logger     *slog.Logger
 }
 
-// NewClient creates the RW2 HTTP client. A non-positive timeout falls back
-// to 30s so a zero value can never produce an already-expired attempt
-// context (config validation normally guarantees this).
+// NewClient creates the RW2 HTTP client; a non-positive timeout falls back
+// to 30s so a zero value can never produce an already-expired attempt context.
 func NewClient(url string, headers map[string]string, timeout time.Duration, attempts int, minBackoff, maxBackoff time.Duration, dm *observation.DestMetrics, logger *slog.Logger) *Client {
 	if timeout <= 0 {
 		timeout = 30 * time.Second
@@ -62,8 +57,8 @@ func NewClient(url string, headers map[string]string, timeout time.Duration, att
 		attempts = 1
 	}
 	return &Client{
-		url:        url,
-		headers:    headers,
+		url:     url,
+		headers: headers,
 		httpClient: &http.Client{Transport: &http.Transport{
 			MaxIdleConns:        100,
 			MaxIdleConnsPerHost: 100,
@@ -79,11 +74,9 @@ func NewClient(url string, headers map[string]string, timeout time.Duration, att
 	}
 }
 
-// Send delivers one request body, retrying per the retry matrix. It returns
-// ok=true only when the remote acknowledged the request with 2xx. Dropped
-// batches are counted and logged (promwriter is lossy by design); err is
-// non-nil only when the context is done. Callers use ok to drive the shard
-// circuit breaker (persistent delivery failure → stop batching, probe).
+// Send delivers one request body, retrying per the retry matrix. ok=true
+// only on a 2xx acknowledgement; err is non-nil only when ctx is done.
+// Callers use ok to drive the shard circuit breaker.
 func (c *Client) Send(ctx context.Context, body []byte, samples int) (bool, error) {
 	for attempt := 0; attempt < c.attempts; attempt++ {
 		if attempt > 0 {
@@ -119,7 +112,7 @@ func (c *Client) Send(ctx context.Context, body []byte, samples int) (bool, erro
 			continue
 		}
 		// On rejections, read a bounded body prefix for diagnostics, then
-		// drain the remainder so the connection can be reused.
+		// drain the remainder for connection reuse.
 		var rejectBody []byte
 		if resp.StatusCode >= 400 && resp.StatusCode < 500 {
 			rejectBody, _ = io.ReadAll(io.LimitReader(resp.Body, 1<<10))
@@ -156,9 +149,9 @@ func (c *Client) Send(ctx context.Context, body []byte, samples int) (bool, erro
 	return false, nil
 }
 
-// backoff computes the exponential backoff with jitter for the given attempt
-// (1-based): min(minBackoff * 2^(attempt-1), maxBackoff), jittered by a
-// factor in [0.5, 1.5).
+// backoff computes the exponential backoff with jitter for the given
+// attempt (1-based): min(minBackoff * 2^(attempt-1), maxBackoff), jittered
+// by a factor in [0.5, 1.5).
 func (c *Client) backoff(attempt int) time.Duration {
 	b := c.minBackoff
 	for i := 1; i < attempt && b < c.maxBackoff; i++ {
@@ -171,11 +164,9 @@ func (c *Client) backoff(attempt int) time.Duration {
 	return time.Duration(float64(b) * f)
 }
 
-// dropReason classifies a 4xx rejection body. Prometheus rejects out of
-// order and duplicate-timestamp samples with distinctive messages (when
-// head has moved past the submitted timestamp); telling them apart from
-// other client errors makes "why is my data missing" diagnosable from
-// promwriter_dropped_samples_total alone.
+// dropReason classifies a 4xx rejection body: out_of_order, duplicate, or
+// non_retryable — making "why is my data missing" diagnosable from the
+// drop counter alone.
 func dropReason(body []byte) string {
 	b := strings.ToLower(string(body))
 	switch {

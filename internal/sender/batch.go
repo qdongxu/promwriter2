@@ -3,16 +3,16 @@ package sender
 import (
 	"slices"
 
+	"github.com/golang/snappy"
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/prometheus/model/labels"
 	writev2 "github.com/prometheus/prometheus/prompb/io/prometheus/write/v2"
-	"github.com/golang/snappy"
 
 	"promwriter/internal/parser"
 )
 
-// seriesEntry accumulates one series inside a batch. Multiple entries per
-// hash are kept for 64-bit hash collision safety.
+// seriesEntry accumulates one series inside a batch; multiple entries per
+// hash guard against 64-bit hash collisions.
 type seriesEntry struct {
 	labels    labels.Labels
 	samples   []parser.Sample
@@ -23,20 +23,20 @@ type seriesEntry struct {
 // Batcher accumulates series until a flush threshold (sample count or
 // estimated serialized size) is reached, then builds one RW2 request.
 type Batcher struct {
-	entries  map[uint64][]*seriesEntry
-	nSamples int
-	estBytes int
+	entries          map[uint64][]*seriesEntry
+	nSamples         int
+	estBytes         int
 	samplesThreshold int
-	bytesThreshold    int
-	mdCache *MetadataCache
+	bytesThreshold   int
+	mdCache          *MetadataCache
 }
 
 // newBatcher creates a batcher for one shard.
 func newBatcher(samplesThreshold, bytesThreshold int, mdCache *MetadataCache) *Batcher {
 	return &Batcher{
-		entries:         map[uint64][]*seriesEntry{},
+		entries:          map[uint64][]*seriesEntry{},
 		samplesThreshold: samplesThreshold,
-		bytesThreshold:    bytesThreshold,
+		bytesThreshold:   bytesThreshold,
 		mdCache:          mdCache,
 	}
 }
@@ -87,15 +87,14 @@ func (b *Batcher) Reset() {
 
 // Stats describes the built request.
 type Stats struct {
-	Series int
+	Series  int
 	Samples int
 }
 
 // Build encodes the batch into a snappy-compressed RW2 request body.
-// Within each TimeSeries, samples and exemplars are sorted by timestamp
-// (RW2 requirement); exemplar label sets are symbolized through the same
-// per-request symbol table; metadata is attached only when it changed for
-// the series since the last time it was sent.
+// Samples and exemplars are sorted by timestamp within each TimeSeries
+// (RW2 requirement); metadata is attached only when it changed for the
+// series since the last time it was sent.
 func (b *Batcher) Build() ([]byte, Stats, error) {
 	var stats Stats
 	if len(b.entries) == 0 {
