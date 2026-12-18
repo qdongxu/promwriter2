@@ -173,9 +173,9 @@ socket ──► gzip.Reader/zstd.Decoder ──► bufio 窗口(256KB) ──�
 ### 4.7 internal/sender —— RW2 发送端（内建，无降级）
 
 - **多目的地扇出（`fanout.go`，sink 的出口边界）**：`remote_write` 为目的地列表（D 个），每个目的地独立拥有整套发送设施——`Sender`（shard 队列、熔断器、Client、认证、Batcher 全部独立，互不影响），不存在主次。sink 将 flush 出的 series 交给 `Fanout`，扇出分两阶段：**阶段一**对全部目的地执行 `TryAdd`（非阻塞、零等待）——预算内直接入队；熔断打开/时钟门控关闭立即拒收；仅队列满时标记"拥塞"。**阶段二**只对拥塞目的地执行有界等待：`context.WithTimeout(抓取ctx, queue.max_wait)`（默认 1s）派生超时后调 `Add` 排队，超时即按 `queue_full` 丢弃该目的地的样本。两阶段保证健康目的地零延误（快者优先）、单一慢目的地不拖慢其余（有界等待）、全部拥塞时返回 false 传导背压。`Fanout.Add` 返回值为各目的地的逻辑与。目的地的内存、丢弃、熔断、耗时全部按 `destination` 标签分维度可观测。目的地数量建议 ≤4（时钟旁路的同步扇出占抓取预算，见下）。
-- `shards.go`：每目的地 N 个 shard，每个为有界队列 + 单 worker 串行发送。分片函数为 `fnv64(最终 labels) % N`——同一 series 恒定映射到同一 shard，series 内样本顺序由此保证（规范要求），不同 series 并行。队列元素为 series（一组标签加该轮抓取中它的样本），预算按**样本数**计（`queue.max_pending_samples`，默认每 shard 50000；chan 槽位数等于预算，多样本 series 由原子计数约束内存上界）。
+- `shards.go`：每目的地 N 个 shard，每个为有界队列 + 单 worker 串行发送。分片函数为 `fnv64(最终 labels) % N`——同一 series 恒定映射到同一 shard，series 内样本顺序由此保证（规范要求），不同 series 并行。队列元素为 series（一组标签加该轮抓取中它的样本），预算按**样本数**计（`queue.max_pending_samples`，默认每 shard 10000；chan 槽位数等于预算、按预算预分配，故该值同时构成本目的地与负载无关的常驻内存地板，多样本 series 由原子计数约束内存上界）。
 - **队列语义（突发与故障二分）**：
-  - **正常突发（远端健康、队列满）→ 背压，不丢数据**：`Add` 阻塞等待 worker 腾出位置（每 20ms 重新检查熔断状态），等待可被生产者 context（抓取超时）与停机打断，放弃时计入 `queue_full`。背压沿数据路反向传导至 socket 读取——抓取变慢（`scrape_duration_seconds` 可观测）、数据零丢失。突发型大目标（如 kube-state-metrics 单轮 20-30MB ≈ 20 万样本）由队列预算整体吸收：4 shard × 50000 = 20 万样本 ≈ 40-50MB 瞬时内存，不触发背压。
+  - **正常突发（远端健康、队列满）→ 背压，不丢数据**：`Add` 阻塞等待 worker 腾出位置（每 20ms 重新检查熔断状态），等待可被生产者 context（抓取超时）与停机打断，放弃时计入 `queue_full`。背压沿数据路反向传导至 socket 读取——抓取变慢（`scrape_duration_seconds` 可观测）、数据零丢失。默认预算 4 shard × 10000 = 4 万样本（≈ 8-10MB 瞬时内存）吸收常规突发；突发型大目标（如 kube-state-metrics 单轮 20-30MB ≈ 20 万样本）超出默认预算，进入背压路径而非丢弃，如需整体吸收须显式调高预算（4 shard × 50000 = 20 万样本 ≈ 40-50MB 瞬时内存）。
   - **环境故障（熔断打开）→ fail fast**：`Add` 立即丢弃（计入 `breaker_open`），不积压、不阻塞。
 - **熔断器（per shard）**：连续 2 次 flush 未被 2xx 确认即打开——清空队列与在途批（计入 `breaker_open`），停止常规 flush 与入队。此后每 `retry.probe_interval`（默认 2s）探测一次：有积压数据时打批发送；无数据时发送空请求探活（Prometheus 对空写返回 2xx）。空探活为必要设计：fail fast 丢弃使队列持续为空，恢复探测不能依赖新数据流入。探测成功即关闭熔断恢复正常，失败即丢弃。**fail fast 加探测恢复**：中断期间零积压、不对远端形成突发压力；对 out-of-order 拒绝场景可自愈——远端一旦接受探测即恢复，后续数据时间戳必然新于中断前。
 - `clock.go`：**时钟检查（顶层键 `clock_check`，与 `remote_write` 平级，默认开启）与全局发送门控**。动机：虚机快照还原后本地时钟在启动阶段漂移、系统校准完成后恢复，该窗口内以漂移时间戳推送，轻则降低 instant query 可见性（查询侧依赖 `--query.lookback-delta`，默认 5m），重则被远端按 out-of-order 拒绝（Prometheus 默认 `--tsdb.out-of-order-time-window=0` 拒绝时钟回退样本）。机制为**以周期测量代替固定启动延迟（start_delay）**：测量收敛即恢复发送，无需按最坏情况盲等。monitor 为全局单例（每管线一个，全部目的地共享同一门控），持有 N 个探测端点（每目的地条目的 URL 与已解析认证头），每 `clock_check.interval`（默认 30s）执行一个探测周期：按轮转顺序逐目的地探测（轮转起点逐周期移动，死接收端不固定占用首探位），**取首个成功读数为当前偏差**——前提假设为各接收端时钟一致（同一 NTP 基础设施），测谁等价；一个周期内全部探测失败记为一次失败周期，连续 2 个失败周期进入 UNKNOWN。单次探测为 HEAD（响应无 Date 头则改发 GET 一次，覆盖部分服务对 HEAD 不回 Date 的实现），读取响应 Date 头计算 `skew = 服务器时间 − 本地接收时刻 + rtt/2`（正值 = 本地慢；Date 头粒度 1s，测量误差上限 ≈ rtt/2 + 1s，相对 5m 阈值可忽略）。任何 HTTP 状态码（404/405/401 等）只要有可解析的 Date 头即视为探测成功——探测只读取时间，不涉及写路径语义。门控三态：
@@ -237,7 +237,7 @@ socket ──► gzip.Reader/zstd.Decoder ──► bufio 窗口(256KB) ──�
 | gzip 解压窗口 | N_target × 32KB | gzip 格式固有滑窗 |
 | zstd 解码窗口 | N_target(enable_zstd 默认开启) × ≤8MiB | 解码器经 sync.Pool 复用；8MiB 为 `WithDecoderMaxWindow` 单帧上限（解压炸弹防护），解压总量另受 body_size_limit 约束 |
 | sink 微批 | N_target × 水位线(1000) × ~150B | OnSample 到转发之间的在途样本 |
-| shard 队列 | N_shard × max_pending_samples（默认 50000/片，~200B/样本 ≈ 40MB 总） | 有界，预算按样本计；满时远端健康→背压等待、熔断打开→清空（有损设计） |
+| shard 队列 | N_shard × max_pending_samples（默认 10000/片；chan 槽位按预算预分配 ~100B/槽 ≈ 4MB 常驻地板，样本在途 ~200B/样本 ≈ 8MB 上限） | 有界，预算按样本计；满时远端健康→背压等待、熔断打开→清空（有损设计） |
 | 在途 HTTP 批 | N_shard × 1 × ≤4MiB | snappy 编码与发送中的请求 |
 | staleness tracker | N_target × min(系列数, 100000) × ~200B | per-target 上轮 series 集合；超上限随机子集退化（偏差可接受） |
 | series/relabel/metadata 缓存 | 有界 LRU（10000/10000/100000） | 三个缓存各自独立上限 |
@@ -319,7 +319,7 @@ remote_write:                        # 目的地列表（每条目独立生效�
       flush_jitter: 1s               # ④ 推送打散
     shards: 4                        # ④ 推送并发
     queue:
-      max_pending_samples: 50000     # 每 shard 已入队样本预算；满时健康→背压不丢
+      max_pending_samples: 10000     # 每 shard 已入队样本预算（chan 按预算预分配，≈4MB 地板）；深突发场景调高
       max_wait: 1s                   # ⑤ 扇出对拥塞目的地的等待上界
     retry:
       probe_interval: 2s             # 熔断打开期间的探测周期

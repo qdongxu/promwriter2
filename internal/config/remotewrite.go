@@ -136,7 +136,13 @@ type QueueConfig struct {
 	// back-pressures the producers (scrapes slow down, no data is lost)
 	// instead of dropping. Data is only dropped when the circuit breaker
 	// confirms a failing remote (fail fast) or the producer gives up
-	// (scrape timeout/shutdown). Default 50000 (per shard).
+	// (scrape timeout/shutdown). Default 10000 (per shard).
+	//
+	// The shard queue channel pre-allocates one slot per budgeted sample
+	// (~100 B each), so the budget also sets a fixed per-destination memory
+	// floor: 4 shards x 10000 = ~4 MB. Deployments absorbing very large
+	// single-scrape bursts (e.g. kube-state-metrics scale) should raise this
+	// explicitly.
 	MaxPendingSamples int `yaml:"max_pending_samples,omitempty"`
 	// MaxWait bounds how long a producer waits for queue space on a
 	// congested-but-healthy destination (fanout phase two): beyond it the
@@ -187,7 +193,7 @@ func (c *RemoteWriteConfig) applyDefaults() {
 		c.Shards = 4
 	}
 	if c.Queue.MaxPendingSamples <= 0 {
-		c.Queue.MaxPendingSamples = 50000
+		c.Queue.MaxPendingSamples = 10000
 	}
 	if c.Batch.Samples <= 0 {
 		c.Batch.Samples = 2000

@@ -198,7 +198,7 @@ B 队列      ▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂         
 B 批次     批1                           批2            （每 15s 到一批）
 B 发送     ▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓   每批 20s > 到达间隔 15s
 B 队列                                    批2 排队  批2 仍未完 … 水位每周期 +1 批
-持续       若干周期后队列打满（默认 4 分片 × 50000 样本/分片）
+持续       若干周期后队列打满（默认 4 分片 × 10000 样本/分片）
 打满后     fanout 阶段二：每 series 最多等 max_wait（默认 1s）
            → 超时丢该 series（queue_full{destination=B}），仅丢 B
 A          阶段一零等待入队 + 独立 goroutine 发送，全程不受影响
@@ -242,7 +242,7 @@ remote_write:
     # shards / batch / retry / flush_on_shutdown
     # 全部沿用现有字段与语义，每条目独立生效。
     queue:
-      max_pending_samples: 50000   # 每分片预算（现有字段）
+      max_pending_samples: 10000   # 每分片预算（chan 按预算预分配，≈1MB 地板/分片）
       max_wait: 1s                 # 有界等待上限（新增字段）
   - name: prom-b
     url: http://prom-b:9090/api/v1/write
@@ -253,7 +253,7 @@ remote_write:
 | 字段 | 位置 | 默认值 | 语义 |
 | --- | --- | --- | --- |
 | `name` | 每条目 | `rw-<序号>` | 目的地标识，用于指标 `destination` 标签、日志与告警 |
-| `queue.max_pending_samples` | 每条目 | 50000/分片 | 每分片待发送样本预算（现有字段，界内存） |
+| `queue.max_pending_samples` | 每条目 | 10000/分片 | 每分片待发送样本预算（界内存；chan 槽位按预算预分配，构成本目的地常驻内存地板，默认 4 分片 ≈ 4MB；深突发部署显式调高） |
 | `queue.max_wait` | 每条目 | 1s | `Add` 等待队列腾位的时间上限；超限按 `queue_full` 丢弃该目的地样本（新增字段，界时间） |
 | `clock_check.*` | 顶层 | 同现值 | 全局时钟检查（enabled/threshold/interval/labels/relabel），语义见第 7 节 |
 | 其余字段 | 每条目 | 与现单目的地配置一致 | 每条目独立生效，语义与现状相同 |
@@ -375,7 +375,7 @@ scrape 域指标（`promwriter_scrape_duration_seconds{job}`、`promwriter_scrap
          + 分片数ᵢ × (batch.samplesᵢ 或 batch.bytesᵢ 对应的批缓冲) + 在途批ᵢ)
 ```
 
-默认配置（每目的地 4 分片 × 50000 样本）下，每目的地队列预算约 20 万样本。D 个目的地的队列总量约为 D × 20 万样本，配置目的地数量时按此预算评估。`queue.max_wait` 不增加内存上界（等待不蓄积样本，蓄积由 `max_pending_samples` 界定）。时钟检查为单实例，其探测 client 随目的地数量线性增长（每 client 一个 HTTP 连接配置，内存可忽略）。
+默认配置（每目的地 4 分片 × 10000 样本）下，每目的地队列预算约 4 万样本，其中 chan 槽位按预算预分配（~100B/槽）构成与负载无关的约 4MB 常驻地板，样本在途部分另按 ~200B/样本计。D 个目的地的队列总量约为 D × 4 万样本，配置目的地数量时按此预算评估。`queue.max_wait` 不增加内存上界（等待不蓄积样本，蓄积由 `max_pending_samples` 界定）。时钟检查为单实例，其探测 client 随目的地数量线性增长（每 client 一个 HTTP 连接配置，内存可忽略）。
 
 ## 11. 实施计划
 
