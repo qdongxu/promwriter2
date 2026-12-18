@@ -161,7 +161,7 @@ remote_write:
 	if rw.Timeout != model.Duration(30*time.Second) {
 		t.Errorf("rw timeout default = %v", rw.Timeout)
 	}
-	if rw.Shards != 4 {
+	if rw.Shards != 1 {
 		t.Errorf("rw shards default = %d", rw.Shards)
 	}
 	if rw.Queue.MaxPendingSamples != 10000 {

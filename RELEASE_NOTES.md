@@ -36,9 +36,64 @@ promwriter 从上游 Prometheus exporter 抓取指标，经标签重写后用 Re
 
 ## 发布历史
 
-- v1.3.1（2026-12-18）：队列默认预算收紧：`remote_write.queue.max_pending_samples` 默认值由 50000 降至 10000（每分片）。动机：分片队列通道按预算预分配槽位，构成与负载无关的常驻内存地板——旧默认下每目的地 4 分片×50000 槽×~100B≈19MB，在实测 56 目标 RSS 97MB 中占主导；收紧后地板降至 ~4MB/目的地。同机实测对照（15s 抓取、写本机 Prometheus）：56 目标（30,240 序列/周期）稳态 RSS 97–100MB→~66MB，单目标 68MB→~37MB；活堆（56 目标）由 ~39MB 降至 ~23MB；吞吐与丢弃行为不变（稳态分片水位 0、零丢弃、样本送达速率不变）。**行为变化**：每目的地突发吸收容量由 20 万样本降至 4 万样本，超出默认预算的深突发不再由队列整体吸收，而是进入背压路径（健康远端不丢数据，抓取循环按 queue.max_wait 放慢）；kube-state-metrics 等 20 万样本级突发场景需整体吸收时，应显式将 max_pending_samples 配置为 50000。文档（docs/design.md、docs/remote-write-ha.md、promwriter_example.yml）同步更新预分配地板与内存模型；README 资源模型新增 GOMEMLIMIT 运行指南——容器部署建议设为配额的 90%，进程不默认设置（避免 GC 死循环风险）。
-- v1.3.0（2026-12-02）：remote_write 多目的地高可用。`remote_write` 改为目的地列表：每条目 name（缺省 rw-<序号>，须唯一）+ URL、认证、超时、shards、queue、batch、retry、flush_on_shutdown 独立生效，url 亦须唯一；旧单映射格式兼容为单元素数组（name=default，记 deprecation 警告）。扇出为两阶段：阶段一对全部目的地非阻塞入队（快者优先、零等待），阶段二仅对拥塞目的地以 `queue.max_wait`（新增字段，默认 1s）为上界等待，超限按 queue_full 丢弃该目的地样本——任一接收端故障、拥塞或排水慢均不影响其余目的地；返回值为各目的地逻辑与。**破坏性行为收紧**：旧单目的地"入队等待最长至抓取超时"的背压语义改为受 max_wait 界定（默认 1s），需要旧语义时将单条目的 queue.max_wait 调大即可。**破坏性指标变更**：发送侧指标全部新增 `destination` 标签——dropped_samples_total{destination,reason}、sent_samples/bytes/requests{destination}、shard_queue_length{destination,shard}、breaker_open{destination,shard}、flush_duration_seconds{destination}；新增直方图 promwriter_egress_wait_seconds{destination}（阶段二入队等待耗时，用于区分单目的地排水慢与总体吞吐不足）；既有告警表达式需按新标签 schema 调整，scrape 域指标不变。配套修正：queue_full 丢弃计数收敛到 shard 单点（此前在 sink flush 与 shard 双重计数，样本被高估）；停机冲刷窗口取各条目 flush_on_shutdown 最大值，各目的地并行冲刷。`clock_check` 由 remote_write 条目内迁移为顶层键（字段不变，探测全局化）：单一 ClockMonitor 持各目的地的探测端点，每周期按轮转顺序探测取首个成功读数，连续 2 个全失败周期关闭门控（UNKNOWN）；全局门控作用于全部目的地，前提假设各接收端时钟一致（NTP）。旧嵌套 clock_check 自动提升为顶层（记 deprecation 警告，顶层与嵌套并存报错，列表条目内出现 clock_check 报错）；时钟旁路改为每目的地一条 lane 同步直推，时钟序列扇出送达全部接收端。完整设计与取舍见 docs/remote-write-ha.md。
-- v1.2.0（2026-12-02）：`clock_check` 新增标签机制——`labels`（静态标签）、`relabel_configs`（目标级）、`metric_relabel_configs`（样本级）。三者经与普通抓取作业相同的 VictoriaMetrics 解码器解析，并复制到注入的内置作业 `promwriter-clock` 的对应字段，执行路径与语义与普通作业完全一致；`external_labels` 照常由旁路 sink 追加。自定义入口收敛于 `clock_check`：`promwriter-clock` 作业名保持保留（用户在 scrape_configs 声明同名作业仍被拒绝），不开放将业务序列导入旁路的配置面。
-- v1.1.0（2026-12-02）：时钟偏差指标重构为 `promwriter_clock_deviation_seconds`（绝对值，方向仅记录在日志）。上报链路由直推改为抓取旁路：进程暴露 `/-/clock` 端点（值与时间戳取最近一次成功探测，探测成功前无样本行）；新增内置抓取作业 `promwriter-clock`（metrics_path `/-/clock`，抓取周期等于 clock_check.interval，目标为本机 http.listen 地址；job_name 保留，用户配置同名作业被拒绝），该作业的样本经独立旁路直推接收端——不排队、不受门控、单次尝试失败即丢弃待下轮重试，携带 job/instance 与 external_labels，时间戳取服务端 Date，本地时钟跳变期间持续可查。旁路仅服务该内置作业，不提供用户可配的旁路开关，主发送路径"非 OK 全丢弃"的门控语义不变。/metrics 注册表删除 `promwriter_clock_skew_seconds` 与 `promwriter_time_probe_success`；UNKNOWN（探测失联）改由告警表达式 `time() - timestamp(promwriter_clock_deviation_seconds) > 2*interval or absent(promwriter_clock_deviation_seconds)` 判定（建议配 for 吞启动瞬态），BAD 门控由 `abs(promwriter_clock_deviation_seconds) > threshold` 判定。
-- v1.0.1（2026-12-02）：新增 remote_write 时钟检查（clock_check，默认开启）：每 interval（默认 30s）向接收端发 HEAD（无 Date 头则改发 GET）探测时钟偏差，|skew| 超过 threshold（默认 5m，对齐 Prometheus --query.lookback-delta 默认值）或连续 2 次探测失败时关闭发送——拒绝入队并清空队列（dropped_samples_total{reason=clock_skew} 计数），偏差回落或探测恢复后自动恢复；门控关闭期间 promwriter_clock_skew_seconds（以服务端时间戳上报）与 promwriter_time_probe_success 持续可查，抓取循环不受影响。该机制以周期测量代替固定启动延迟，覆盖虚机快照还原后本地时钟漂移直至校准完成的窗口。
-- v1.0.0（2026-12-02）：抓取响应压缩新增 zstd，默认开启——Accept-Encoding 按 q 差序协商（zstd, gzip;q=0.9），zstd-capable 目标优先选 zstd，其余目标回退 gzip，显式 enable_zstd: false 关闭；/metrics 自身端点对声明 zstd 的抓取方提供 zstd 压缩响应。
+- **v1.3.1（2026-12-18）：默认内存画像收紧**
+
+  两处默认值变更：
+
+  - `remote_write.shards`：4 → 1
+  - `remote_write.queue.max_pending_samples`（每分片）：50000 → 10000
+
+  队列槽位在启动时预分配，内存占用与负载无关：旧默认给每个目的地留下约 19MB 常驻内存，新默认约 1MB。同机实测（56 目标、15s 抓取间隔、写本机 Prometheus）：稳态内存由 97–100MB 降至 62MB，单目标由 68MB 降至 31MB；吞吐与丢弃行为不变。
+
+  **升级注意**：单个目的地的突发吸收容量由 20 万样本（4×50000）降至 1 万样本（1×10000）。队列写满时抓取先放慢（等待上界 `queue.max_wait`，默认 1s），仍写不进则按 `queue_full` 丢弃。单轮抓取量达数万样本（如 kube-state-metrics）或接收端延迟较高的部署，建议显式配置：
+
+  ```yaml
+  remote_write:
+    - shards: 4
+      queue:
+        max_pending_samples: 50000
+      batch:
+        samples: 10000
+        bytes: 8MiB
+  ```
+
+  两套部署画像（默认精简、k8s 大突发）见 `docs/design.md` 5.1 节与 `promwriter_example.yml`。容器部署建议将 `GOMEMLIMIT` 设为内存配额的 90%，进程不自行设置。
+- **v1.3.0（2026-12-02）：remote_write 多目的地高可用**
+
+  `remote_write` 改为目的地列表，每个目的地独立配置（`name`、URL、认证、超时、`shards`、`queue`、`batch`、`retry`、`flush_on_shutdown`）、独立收发：任一接收端故障、拥塞或排水慢，不影响其余目的地。旧单映射格式仍可使用，视为单元素列表（记 deprecation 警告）。
+
+  两个破坏性变更，升级前需检查：
+
+  - **发送侧指标全部新增 `destination` 标签**：`dropped_samples_total`、`sent_samples/bytes/requests`、`shard_queue_length`、`breaker_open`、`flush_duration_seconds` 均受影响，既有告警表达式需按新标签调整；新增直方图 `promwriter_egress_wait_seconds{destination}`。抓取侧指标不变。
+  - **队列满时的等待语义收紧**：上界由"等待至抓取超时"改为 `queue.max_wait`（新增字段，默认 1s）。需要旧语义时调大该值。
+
+  其他变更：
+
+  - 扇出分两阶段：先对全部目的地非阻塞入队，仅对拥塞目的地等待（不超过 `queue.max_wait`），超限按 `queue_full` 丢弃该目的地样本。
+  - `clock_check` 由 remote_write 条目内迁移为顶层键（字段不变），旧嵌套配置自动提升（记 deprecation 警告）。多个接收端按轮转探测，任一成功读数即有效；偏差超阈值时全局关断发送。
+  - `queue_full` 丢弃计数此前在两处重复累加导致高估，收敛为单点计数。
+  - 停机冲刷窗口取各条目 `flush_on_shutdown` 最大值，各目的地并行冲刷。
+
+  完整设计与取舍见 `docs/remote-write-ha.md`。
+- **v1.2.0（2026-12-02）：时钟序列支持自定义标签**
+
+  `clock_check` 新增三个字段，语法与语义同普通抓取作业，作用于内置的 `promwriter-clock` 作业：
+
+  - `labels`：静态标签。
+  - `relabel_configs`：目标级重写规则。
+  - `metric_relabel_configs`：样本级重写规则。
+
+  `external_labels` 照常追加。`promwriter-clock` 作业名保留，用户在 `scrape_configs` 声明同名作业仍被拒绝。
+- **v1.1.0（2026-12-02）：时钟偏差指标重构**
+
+  - `promwriter_clock_skew_seconds` 更名为 `promwriter_clock_deviation_seconds`（取绝对值，方向仅记录在日志），旧指标名从 `/metrics` 删除。
+  - 上报链路改为抓取旁路：进程暴露 `/-/clock` 端点，内置 `promwriter-clock` 作业按 `clock_check.interval` 抓取并经独立旁路直推接收端——不排队、不受门控，本地时钟跳变期间持续可查。
+  - 探测失联（UNKNOWN）改由告警表达式判定：`time() - timestamp(promwriter_clock_deviation_seconds) > 2*interval or absent(promwriter_clock_deviation_seconds)`；偏差门控由 `abs(promwriter_clock_deviation_seconds) > threshold` 判定。
+- **v1.0.1（2026-12-02）：新增时钟检查（clock_check）**
+
+  - 每 interval（默认 30s）探测接收端时钟（HEAD 请求，无 Date 头则改 GET），偏差超过 threshold（默认 5m）或连续 2 次探测失败时暂停发送并清空队列（按 `clock_skew` 原因计数丢弃），偏差回落或探测恢复后自动恢复。
+  - 用于虚机快照还原后本地时钟未校准的窗口，避免该阶段产生乱序样本。
+- **v1.0.0（2026-12-02）：抓取压缩支持 zstd**
+
+  - Accept-Encoding 按 q 值协商（`zstd, gzip;q=0.9`），支持 zstd 的目标优先使用 zstd，其余回退 gzip；`enable_zstd: false` 可关闭。
+  - `/metrics` 端点对声明 zstd 的抓取方提供 zstd 压缩响应。

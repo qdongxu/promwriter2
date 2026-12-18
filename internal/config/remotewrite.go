@@ -48,7 +48,11 @@ type RemoteWriteConfig struct {
 
 	// Shards is the number of per-shard queues; series are mapped by label
 	// hash so each series always travels the same shard, preserving
-	// per-series order. Default 4.
+	// per-series order. Each shard keeps one request in flight at a time,
+	// so drain throughput scales with shards x batch.samples / request
+	// latency. Default 1, sized for agents scraping a handful of targets
+	// (node_exporter class); raise to 4 for cluster-scale targets
+	// (kubernetes/cAdvisor) or high-latency receivers. Max 128.
 	Shards int `yaml:"shards,omitempty"`
 
 	// Queue is the in-memory queue settings.
@@ -140,9 +144,9 @@ type QueueConfig struct {
 	//
 	// The shard queue channel pre-allocates one slot per budgeted sample
 	// (~100 B each), so the budget also sets a fixed per-destination memory
-	// floor: 4 shards x 10000 = ~4 MB. Deployments absorbing very large
-	// single-scrape bursts (e.g. kube-state-metrics scale) should raise this
-	// explicitly.
+	// floor: shards x 10000 = ~1 MB at the default shard count. Deployments
+	// absorbing very large single-scrape bursts (e.g. kube-state-metrics
+	// scale) should raise this explicitly (4 x 50000 with shards: 4).
 	MaxPendingSamples int `yaml:"max_pending_samples,omitempty"`
 	// MaxWait bounds how long a producer waits for queue space on a
 	// congested-but-healthy destination (fanout phase two): beyond it the
@@ -190,7 +194,7 @@ func (c *RemoteWriteConfig) applyDefaults() {
 		c.Timeout = model.Duration(30 * time.Second)
 	}
 	if c.Shards <= 0 {
-		c.Shards = 4
+		c.Shards = 1
 	}
 	if c.Queue.MaxPendingSamples <= 0 {
 		c.Queue.MaxPendingSamples = 10000
