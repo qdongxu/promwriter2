@@ -18,21 +18,16 @@ import (
 
 // Target is one resolved scrape target.
 type Target struct {
-	// JobName is the scrape job this target belongs to.
 	JobName string
-	// Labels is the final target label set (post target-relabel, post
-	// validation, __meta_* labels removed, instance defaulted). It still
-	// contains internal __-prefixed labels (__address__, __scheme__,
-	// __metrics_path__, __param_*, __scrape_interval__, __scrape_timeout__).
+	// Labels is the final target label set, still containing the internal
+	// __-prefixed labels that drive the scrape machinery.
 	Labels labels.Labels
-	// SampleLabels is Labels with internal __-prefixed labels removed —
-	// the set merged into scraped samples and report series (reference:
-	// buildLabels strips the reserved prefix).
+	// SampleLabels is Labels minus the internal __-prefixed labels; this is
+	// the set merged into scraped samples and report series.
 	SampleLabels labels.Labels
-	// URL is the scrape URL (scheme + address + path + params).
-	URL string
-	// Interval and Timeout are the effective scrape timings (possibly
-	// overridden via __scrape_interval__/__scrape_timeout__ labels).
+	URL          string
+	// Interval and Timeout are the effective scrape timings, possibly
+	// overridden via __scrape_interval__/__scrape_timeout__.
 	Interval time.Duration
 	Timeout  time.Duration
 }
@@ -43,9 +38,8 @@ func (t *Target) String() string {
 }
 
 // sampleLabels strips internal __-prefixed labels (sorted output): the
-// reserved labels (__address__, __scheme__, __metrics_path__, __param_*,
-// __scrape_interval__, __scrape_timeout__) drive the scrape machinery but
-// must not leak into the series written remotely.
+// reserved labels drive the scrape machinery but must not leak into the
+// remotely written series.
 func sampleLabels(lset labels.Labels) labels.Labels {
 	var sb labels.ScratchBuilder
 	lset.Range(func(l labels.Label) {
@@ -57,20 +51,12 @@ func sampleLabels(lset labels.Labels) labels.Labels {
 	return sb.Labels()
 }
 
-// BuildTargets resolves one job's discovery groups into final targets.
-//
-// Pipeline (per target):
-//  1. PopulateDiscoveredLabels merges group + target labels and injects
-//     defaults (job, __address__ requirement, __scheme__, __metrics_path__,
-//     __param_*, scrape timing labels) — reference function.
-//  2. VM target relabeling (sc.ParsedRelabelConfigs); an empty result drops
-//     the target.
-//  3. The relabeled labels are written back as the discovered label set and
-//     run through PopulateLabels — the reference validation and cleanup
-//     (label validation, __meta_* removal, instance defaulting). Because
-//     defaults are only injected when missing, a relabel rule that removed
-//     job or __scheme__ gets the default re-injected — a documented, benign
-//     deviation from the reference behavior.
+// BuildTargets resolves one job's discovery groups into final targets:
+// PopulateDiscoveredLabels injects the defaults, VM target relabeling runs
+// (an empty result drops the target), and PopulateLabels performs the
+// reference validation and cleanup. Defaults are re-injected when missing,
+// so a relabel rule that removed job or __scheme__ gets it back — a
+// documented benign deviation.
 func BuildTargets(sc *config.ScrapeConfig, groups []*targetgroup.Group, logger *slog.Logger) []*Target {
 	var out []*Target
 	for _, tg := range groups {

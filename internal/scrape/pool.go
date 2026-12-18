@@ -27,12 +27,12 @@ type Pool struct {
 	metrics *observation.Metrics
 	logger  *slog.Logger
 
-	fetcher     *Fetcher
-	relabelCache *relabel.Cache
+	fetcher       *Fetcher
+	relabelCache  *relabel.Cache
 	metricRelabel *promrelabel.ParsedConfigs
 
-	honorLabels             bool
-	honorTimestamps         bool
+	honorLabels              bool
+	honorTimestamps          bool
 	trackTimestampsStaleness bool
 
 	sampleLimit           int
@@ -60,14 +60,14 @@ func NewPool(parent context.Context, sc *config.ScrapeConfig, sk *sink.Sink, met
 	host, _ := os.Hostname()
 
 	p := &Pool{
-		jobName: sc.JobName,
-		ctx:     ctx,
-		cancel:  cancel,
-		sink:    sk,
-		metrics: metrics,
-		logger:  logger,
-		fetcher:  fetcher,
-		relabelCache: relabel.NewCache(10000),
+		jobName:       sc.JobName,
+		ctx:           ctx,
+		cancel:        cancel,
+		sink:          sk,
+		metrics:       metrics,
+		logger:        logger,
+		fetcher:       fetcher,
+		relabelCache:  relabel.NewCache(10000),
 		metricRelabel: sc.ParsedMetricRelabelConfigs,
 
 		honorLabels:              sc.HonorLabels,
@@ -123,9 +123,8 @@ func (p *Pool) Sync(targets []*discovery.Target) {
 }
 
 // Stop terminates all loops of the job. emitStaleness controls whether the
-// last scrape's series are marked stale. Cancelling the pool ctx first
-// aborts in-flight scrapes (their partial data rolls back); the loops then
-// drain and exit.
+// last scrape's series are marked stale. Cancelling the pool ctx aborts
+// in-flight scrapes (partial data rolls back); the loops then drain.
 func (p *Pool) Stop(emitStaleness bool) {
 	p.mu.Lock()
 	loops := make([]*Loop, 0, len(p.loops))
@@ -163,4 +162,3 @@ func fnv64a(s string) uint64 {
 	h.Write([]byte(s))
 	return h.Sum64()
 }
-

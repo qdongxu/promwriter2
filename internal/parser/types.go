@@ -10,17 +10,14 @@ import (
 	"github.com/prometheus/prometheus/model/labels"
 )
 
-// Sample is a float sample. Labels are carried by the series grouping in the
-// sink, not by the sample itself.
+// Sample is a float sample; labels live on the series grouping in the sink.
 type Sample struct {
 	Value     float64
 	Timestamp int64 // milliseconds
 }
 
-// HistogramValue is a native histogram sample. M1 of promwriter does not
-// produce these (native histograms only appear in protobuf exposition, which
-// is not parsed yet); the type exists so later stages can be added without
-// interface churn.
+// HistogramValue is a native histogram sample, reserved for future protobuf
+// exposition support; the type exists to avoid later interface churn.
 type HistogramValue struct {
 	H         *histogram.Histogram
 	FH        *histogram.FloatHistogram
@@ -41,9 +38,9 @@ type Metadata struct {
 	Unit string
 }
 
-// Series is the unit the sink hands to the sender: a set of final labels plus
-// the samples/exemplars accumulated for the current flush window, plus
-// optional family metadata (keyed by the __name__ label of the series).
+// Series is the unit the sink hands to the sender: final labels, the
+// samples/exemplars of the current flush window, and optional family
+// metadata keyed by the series' __name__.
 type Series struct {
 	Labels    labels.Labels
 	Samples   []Sample

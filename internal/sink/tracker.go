@@ -2,11 +2,8 @@ package sink
 
 import "github.com/prometheus/prometheus/model/labels"
 
-// maxTrackedSeries caps per-target staleness tracking. Staleness markers
-// require knowing the full label set of every series from the previous
-// scrape; for very large targets this bound keeps memory predictable. When a
-// target exceeds it, staleness markers become incomplete (the newest series
-// win) — a documented lossy deviation.
+// maxTrackedSeries caps per-target staleness tracking so memory stays
+// bounded; beyond it staleness markers become incomplete (documented lossy).
 const maxTrackedSeries = 100000
 
 // trackedSeries is one series recorded for staleness purposes.
@@ -15,9 +12,9 @@ type trackedSeries struct {
 	explicitTS bool
 }
 
-// SeriesTracker remembers the series of the last successful scrape of one
-// target so the next scrape can emit staleness markers for series that
-// disappeared. It is owned by the target's loop goroutine; no locking.
+// SeriesTracker remembers the series of a target's last successful scrape
+// so the next scrape can emit staleness markers for the disappeared ones.
+// Owned by the target's loop goroutine; no locking.
 type SeriesTracker struct {
 	series map[uint64]trackedSeries
 }

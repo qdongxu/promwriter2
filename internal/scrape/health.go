@@ -11,17 +11,17 @@ import (
 	"promwriter/internal/sink"
 )
 
-// Health reports the per-target scrape health metrics (up, scrape_duration_seconds,
-// scrape_samples_scraped, scrape_samples_post_metric_relabeling, scrape_series_added),
-// matching the reference semantics: report samples bypass metric relabeling and
-// carry the target label set plus __name__.
+// Health reports the per-target scrape health series (up,
+// scrape_duration_seconds, scrape_samples_scraped, ...) with reference
+// semantics: report samples bypass metric relabeling and carry the target
+// label set plus __name__.
 type Health struct {
-	sink     *sink.Sink
-	metrics  *observation.Metrics
-	base     labels.Labels // target labels (job, instance, ...)
-	jobName  string
-	startTS  int64 // ms, scrape start
-	ctx      context.Context // pool ctx: alive after a failed (timed-out) scrape
+	sink    *sink.Sink
+	metrics *observation.Metrics
+	base    labels.Labels
+	jobName string
+	startTS int64           // ms
+	ctx     context.Context // pool ctx: alive after a failed (timed-out) scrape
 }
 
 func newHealth(ctx context.Context, s *sink.Sink, metrics *observation.Metrics, base labels.Labels, jobName string, startTS int64) *Health {
@@ -62,10 +62,8 @@ func (h *Health) emit(b *labels.Builder, name string, v float64) {
 	h.sink.Emit(h.ctx, b.Labels(), v, h.startTS)
 }
 
-// classifyError buckets a scrape error for promwriter_scrape_errors_total.
-// Error origins mark themselves with stable substrings: the fetcher wraps
-// parser errors as "parsing ...", the body limit and appender limits have
-// distinctive messages.
+// classifyError buckets a scrape error for promwriter_scrape_errors_total;
+// each error origin marks itself with stable substrings in its message.
 func classifyError(err error) string {
 	msg := err.Error()
 	switch {

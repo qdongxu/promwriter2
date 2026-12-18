@@ -13,60 +13,42 @@ import (
 	"promwriter/internal/config"
 )
 
-// ClockDeviationMetric is the gauge exposed on the /-/clock endpoint and
-// delivered through the clock lane: the absolute difference between the
-// local clock and the remote write receiver's clock, sampled with the
-// receiver's timestamp.
+// ClockDeviationMetric is the gauge exposed on /-/clock and the clock lane:
+// the absolute difference between the local clock and the receiver's clock.
 const ClockDeviationMetric = "promwriter_clock_deviation_seconds"
 
 // ClockDeviationHelp is the exposition HELP line for ClockDeviationMetric.
-// Magnitude only: the sign of the offset (local clock ahead or behind) is
-// logged locally, not encoded in the metric.
 const ClockDeviationHelp = "Absolute difference between the local clock and the remote write receiver's clock in seconds (magnitude only; the sign is logged locally), reported by promwriter with the receiver's timestamp."
 
-// clockProbeTimeout bounds one clock probe (HEAD or GET). The Date header
+// clockProbeTimeout bounds one clock probe (HEAD or GET); the Date header
 // arrives with the response headers, so the bound never waits for a body.
 const clockProbeTimeout = 5 * time.Second
 
-// clockGateFailures is the number of consecutive probe cycles in which
-// every destination failed that closes an open gate: a single blip is
-// tolerated, a persistently unprobeable receiver set leaves the gate in
-// UNKNOWN (dropping).
+// clockGateFailures is the number of consecutive all-destination-failed
+// cycles that closes an open gate.
 const clockGateFailures = 2
 
-// errNoDate marks a response without a usable Date header; it triggers the
-// GET fallback after HEAD.
+// errNoDate marks a response without a usable Date header; it triggers the GET fallback.
 var errNoDate = errors.New("response carries no Date header")
 
 // clockSnapshot is one successful probe's result, served on /-/clock.
 type clockSnapshot struct {
-	deviation float64 // |skew| in seconds
-	serverTS  int64   // receiver clock at the probe, in milliseconds
+	deviation float64
+	serverTS  int64
 }
 
-// clockTarget is one probe endpoint: a remote_write entry's URL with its
-// resolved receiver auth. The monitor probes every target each cycle.
+// clockTarget is one probe endpoint: a remote_write entry's URL with resolved auth.
 type clockTarget struct {
-	name    string // destination name, for logs
+	name    string
 	url     string
 	headers map[string]string
 }
 
-// ClockMonitor probes the remote write receivers' wall clocks and decides
-// whether remote write is allowed: allowed iff the latest successful
-// reading measured |skew| <= threshold. All destinations are assumed to
-// share a clock (common NTP infrastructure), so the gate is global: one
-// monitor serves the whole pipeline, and every destination's shards read
-// the same state. Each probe cycle probes the destinations in rotating
-// order and takes the first successful reading; a cycle where every
-// probe fails counts as one failed cycle. The gate starts closed
-// (UNKNOWN: before the first successful probe nothing is sent) and opens
-// on the first in-tolerance reading. The monitor is owned by the
-// pipeline: main starts it with Run, stops it with Stop, serves its
-// Snapshot on /-/clock, and hands it to the senders, whose shards read
-// the gate state on their hot paths. All state transitions happen on the
-// run goroutine; readers only touch the allow atomic and the snapshot
-// pointer.
+// ClockMonitor probes the receivers' wall clocks and gates remote write:
+// allowed iff the latest successful reading measured |skew| <= threshold.
+// All destinations are assumed to share a clock, so one monitor and one
+// gate serve the whole pipeline. All state transitions happen on the run
+// goroutine; readers only touch the allow atomic and the snapshot pointer.
 type ClockMonitor struct {
 	targets   []clockTarget
 	threshold time.Duration
@@ -79,20 +61,16 @@ type ClockMonitor struct {
 	cancel context.CancelFunc
 	done   chan struct{}
 
-	allow     atomic.Bool // remote write allowed (last reading in tolerance)
-	snap      atomic.Pointer[clockSnapshot]
-	failures  int // consecutive failed cycles; run goroutine only
-	rotation  int // first probe index of the next cycle; run goroutine only
+	allow    atomic.Bool
+	snap     atomic.Pointer[clockSnapshot]
+	failures int
+	rotation int
 }
 
 // NewClockMonitor creates the monitor for all remote_write destinations;
-// Run starts the probing goroutine, Stop shuts it down. Each entry of rws
+// Run starts the probing goroutine, Stop shuts it down. Each entry
 // contributes one probe target carrying its URL and resolved receiver
-// auth (credential files are read once per pipeline build, mirroring
-// sender.New and NewClockLane); clk supplies the gate parameters from
-// the top-level clock_check section and must be non-nil with defaults
-// applied (Load guarantees this). A nil result from the caller (clock
-// check disabled) is supported by the nil-tolerant allowed method.
+// auth; clk must be non-nil with defaults applied.
 func NewClockMonitor(rws []*config.RemoteWriteConfig, clk *config.ClockCheckConfig, logger *slog.Logger) (*ClockMonitor, error) {
 	targets := make([]clockTarget, 0, len(rws))
 	for _, rw := range rws {
@@ -121,9 +99,8 @@ func NewClockMonitor(rws []*config.RemoteWriteConfig, clk *config.ClockCheckConf
 	}, nil
 }
 
-// allowed reports whether remote write is currently permitted. A nil
-// monitor (clock check disabled) always allows; the shard hot paths call
-// this for every enqueue and every flush.
+// allowed reports whether remote write is currently permitted; a nil
+// monitor (clock check disabled) always allows.
 func (m *ClockMonitor) allowed() bool {
 	if m == nil {
 		return true
@@ -131,10 +108,9 @@ func (m *ClockMonitor) allowed() bool {
 	return m.allow.Load()
 }
 
-// Snapshot returns the last successful probe's result: the absolute
-// deviation in seconds and the receiver's clock in milliseconds. ok is
-// false before the first successful probe — the endpoint then serves the
-// HELP/TYPE header only, and no series exists yet.
+// Snapshot returns the last successful probe's absolute deviation in
+// seconds and the receiver's clock in milliseconds; ok is false before
+// the first successful probe.
 func (m *ClockMonitor) Snapshot() (deviation float64, serverTS int64, ok bool) {
 	s := m.snap.Load()
 	if s == nil {
@@ -159,8 +135,7 @@ func (m *ClockMonitor) Run() {
 	}
 }
 
-// Stop cancels the monitor and waits for the run goroutine; an in-flight
-// probe is aborted by the context.
+// Stop cancels the monitor and waits for the run goroutine.
 func (m *ClockMonitor) Stop() {
 	m.cancel()
 	select {
@@ -170,10 +145,8 @@ func (m *ClockMonitor) Stop() {
 	}
 }
 
-// probeAndAct runs one probe cycle and applies the result: the /-/clock
-// snapshot, the gate state, and transition logs. The logs carry the
-// probed destination and the signed skew (direction is an on-site
-// diagnostic).
+// probeAndAct runs one probe cycle and applies the snapshot, gate state,
+// and transition logs.
 func (m *ClockMonitor) probeAndAct() {
 	skew, server, dest, err := m.probeCycle()
 	if err != nil {
@@ -220,10 +193,8 @@ func (m *ClockMonitor) probeAndAct() {
 }
 
 // probeCycle probes the destinations in rotating order and returns the
-// first successful reading. The rotation start advances every cycle, so
-// a persistently unreachable receiver does not permanently occupy the
-// first-probe position; one probe timeout costs the cycle a single
-// timeout, not N.
+// first successful reading. The rotation start advances every cycle so no
+// destination permanently occupies the first-probe position.
 func (m *ClockMonitor) probeCycle() (skew time.Duration, server time.Time, dest string, err error) {
 	n := len(m.targets)
 	start := m.rotation % n
@@ -247,12 +218,10 @@ func (m *ClockMonitor) probeCycle() (skew time.Duration, server time.Time, dest 
 	return 0, time.Time{}, "", fmt.Errorf("all %d destinations failed to probe: %w", n, lastErr)
 }
 
-// probe measures the probed receiver's clock skew: any HTTP response
-// with a parseable Date header counts (404/405/401 are fine — the header
-// is what matters, not the status). HEAD responses may omit the header,
-// so a GET is retried once. skew = serverDate − t_recv + rtt/2
-// (positive = local clock behind the receiver); the error bound is
-// rtt/2 + 1s, negligible against the 5m default threshold.
+// probe measures the probed receiver's clock skew: any HTTP response with
+// a parseable Date header counts. HEAD responses may omit the header, so
+// a GET is retried once. skew = serverDate − t_recv + rtt/2 (positive =
+// local clock behind the receiver).
 func (m *ClockMonitor) probe(t clockTarget) (skew time.Duration, server time.Time, err error) {
 	skew, server, err = m.probeOnce(t, http.MethodHead)
 	if errors.Is(err, errNoDate) {
@@ -261,8 +230,7 @@ func (m *ClockMonitor) probe(t clockTarget) (skew time.Duration, server time.Tim
 	return skew, server, err
 }
 
-// probeOnce issues one request and derives the skew from its Date
-// header.
+// probeOnce issues one request and derives the skew from its Date header.
 func (m *ClockMonitor) probeOnce(t clockTarget, method string) (time.Duration, time.Time, error) {
 	ctx, cancel := context.WithTimeout(m.ctx, clockProbeTimeout)
 	defer cancel()

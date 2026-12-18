@@ -2,9 +2,8 @@ package sender
 
 import "promwriter/internal/parser"
 
-// maxMetadataEntries caps the per-shard metadata cache: series whose
-// metadata was already sent once are recognized until evicted; after
-// eviction the metadata is resent once.
+// maxMetadataEntries caps the per-shard metadata cache; after eviction the
+// metadata is resent once.
 const maxMetadataEntries = 100000
 
 // MetadataCache remembers the last metadata sent per series so metadata is

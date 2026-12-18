@@ -14,10 +14,10 @@ import (
 // reservedHeaders must not be overridden by user configuration; they are set
 // by the RW2 client itself.
 var reservedHeaders = map[string]struct{}{
-	"content-type":                     {},
-	"content-encoding":                 {},
+	"content-type":                      {},
+	"content-encoding":                  {},
 	"x-prometheus-remote-write-version": {},
-	"user-agent":                       {},
+	"user-agent":                        {},
 }
 
 // RemoteWriteConfig configures one Remote Write 2.0 destination entry of
@@ -38,9 +38,9 @@ type RemoteWriteConfig struct {
 	// Authentication to the receiver. Same semantics as the Prometheus
 	// http client config (mutual exclusion, file support). mTLS is not
 	// supported by decision: https URLs verify against the system roots.
-	BearerToken     config.Secret        `yaml:"bearer_token,omitempty"`
-	BearerTokenFile string               `yaml:"bearer_token_file,omitempty"`
-	BasicAuth       *config.BasicAuth    `yaml:"basic_auth,omitempty"`
+	BearerToken     config.Secret         `yaml:"bearer_token,omitempty"`
+	BearerTokenFile string                `yaml:"bearer_token_file,omitempty"`
+	BasicAuth       *config.BasicAuth     `yaml:"basic_auth,omitempty"`
 	Authorization   *config.Authorization `yaml:"authorization,omitempty"`
 
 	// Timeout is the per-attempt HTTP timeout. Default 30s.
@@ -76,20 +76,15 @@ const (
 	defaultClockInterval  = model.Duration(30 * time.Second)
 )
 
-// ClockCheckConfig configures the global receiver clock check. It is a
-// top-level configuration key (sibling of remote_write): one gate shared
-// by all destinations, probing them round-robin (see docs/remote-write-ha.md
-// section 7). A machine restored from a VM snapshot boots with a wrong
-// clock and calibrates it only after NTP settles; samples carrying such
-// timestamps are rejected or misplaced by the receiver. promwriter probes
-// the receivers' wall clocks and, while the local clock differs by more
-// than Threshold, drops all scraped data instead of delivering it
-// (metrics are a renewable resource: stable reporting beats data
-// retention). The measured deviation is reported as
-// promwriter_clock_deviation_seconds (absolute value) on the local /-/clock
-// endpoint, scraped by the internally injected promwriter-clock job and
-// delivered through per-destination ungated egress lanes carrying the
-// receiver's timestamp, so it stays observable while the gate is closed.
+// ClockCheckConfig configures the global receiver clock check, a top-level
+// key (sibling of remote_write): one gate shared by all destinations,
+// probing them round-robin (see docs/remote-write-ha.md section 7). While
+// the local clock differs from a receiver clock by more than Threshold,
+// promwriter drops scraped data instead of delivering it (metrics are a
+// renewable resource). The measured deviation is reported as
+// promwriter_clock_deviation_seconds on /-/clock, scraped by the injected
+// promwriter-clock job and delivered through per-destination ungated
+// egress lanes so it stays observable while the gate is closed.
 type ClockCheckConfig struct {
 	// Enabled controls the check. A nil value (absent clock_check section
 	// or absent enabled key) means enabled; false disables it.
