@@ -36,7 +36,7 @@ promwriter 从上游 Prometheus exporter 抓取指标，经标签重写后用 Re
 
 ## 发布历史
 
-- **v1.3.1（2026-12-18）：默认内存画像收紧**
+- **v1.4.1（2026-12-18）：默认内存画像收紧**
 
   两处默认值变更：
 
@@ -58,6 +58,10 @@ promwriter 从上游 Prometheus exporter 抓取指标，经标签重写后用 Re
   ```
 
   两套部署画像（默认精简、k8s 大突发）见 `docs/design.md` 5.1 节与 `promwriter_example.yml`。容器部署建议将 `GOMEMLIMIT` 设为内存配额的 90%，进程不自行设置。
+
+  其他变更：
+
+  - 源码注释全量瘦身：设计论述移入设计文档，源码保留包/函数级简短说明与关键契约（AGENTS.md「代码注释」节为规范出处）。全部为注释与文档变更，无行为变化。
 - **v1.3.0（2026-12-02）：remote_write 多目的地高可用**
 
   `remote_write` 改为目的地列表，每个目的地独立配置（`name`、URL、认证、超时、`shards`、`queue`、`batch`、`retry`、`flush_on_shutdown`）、独立收发：任一接收端故障、拥塞或排水慢，不影响其余目的地。旧单映射格式仍可使用，视为单元素列表（记 deprecation 警告）。
