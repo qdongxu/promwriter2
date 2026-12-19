@@ -14,9 +14,10 @@ import (
 	"promwriter/internal/parser"
 )
 
-// Sender fans series out to N shard queues by label hash so each series
-// travels one shard and per-series sample order is preserved. Queues are
-// bounded by a pending-sample budget.
+// Sender fans series out to N shard generation caches by label hash so each
+// series travels one shard and per-series sample order is preserved. With
+// the default shard count of 1 a whole batch merges under one lock, which
+// makes generation replacement atomic per scrape round.
 type Sender struct {
 	cfg     *config.RemoteWriteConfig
 	client  *Client
@@ -30,7 +31,6 @@ type Sender struct {
 // New starts the sender with its shard workers. clock is the pipeline's
 // clock monitor (nil: clock check disabled); the pipeline starts and stops it.
 func New(cfg *config.RemoteWriteConfig, clock *ClockMonitor, metrics *observation.Metrics, logger *slog.Logger) (*Sender, error) {
-	// Bind sender-domain metrics to this destination so every report carries the label.
 	dm := metrics.ForDestination(cfg.Name)
 	// Auth resolution reads credential files; errors surface at startup/reload time.
 	headers, err := receiverHeaders(cfg)
@@ -63,23 +63,40 @@ func New(cfg *config.RemoteWriteConfig, clock *ClockMonitor, metrics *observatio
 	return s, nil
 }
 
-// Add enqueues one series. When the shard queue is full and the remote is
-// healthy it blocks until the worker makes room, bounded by ctx. It returns
-// false (dropped, counted) when the breaker is open or ctx is done first.
-func (s *Sender) Add(ctx context.Context, series parser.Series) bool {
-	h := series.Labels.Hash()
-	sh := s.shards[int(h%uint64(len(s.shards)))]
-	return sh.add(ctx, series)
+// Add merges one batch; it implements sink.Egress. Merging never blocks the
+// producer: rejections are gate refusals (breaker, clock) or generation
+// overwrites, all counted on the destination side.
+func (s *Sender) Add(ctx context.Context, series []parser.Series) bool {
+	a, _ := s.TryAddBatch(series)
+	return a
 }
 
-// TryAdd enqueues one series without blocking. congested=true means the
-// queue is full but the remote is healthy (a bounded Add wait may still
-// succeed); congested=false means the breaker is open or the clock gate is
-// closed — the samples were already counted as dropped.
-func (s *Sender) TryAdd(series parser.Series) (accepted, congested bool) {
-	h := series.Labels.Hash()
-	sh := s.shards[int(h%uint64(len(s.shards)))]
-	return sh.tryAdd(series)
+// TryAddBatch merges one batch into the shard caches. accepted=false means a
+// shard gate rejected (and counted) its part of the batch. congested is
+// always false: the generation cache has no queue to fill.
+func (s *Sender) TryAddBatch(series []parser.Series) (accepted, congested bool) {
+	if len(series) == 0 {
+		return true, false
+	}
+	if len(s.shards) == 1 {
+		a, _ := s.shards[0].tryAddBatch(series)
+		return a, false
+	}
+	groups := make([][]parser.Series, len(s.shards))
+	for _, sr := range series {
+		i := int(sr.Labels.Hash() % uint64(len(s.shards)))
+		groups[i] = append(groups[i], sr)
+	}
+	ok := true
+	for i, g := range groups {
+		if len(g) == 0 {
+			continue
+		}
+		if a, _ := s.shards[i].tryAddBatch(g); !a {
+			ok = false
+		}
+	}
+	return ok, false
 }
 
 // Close stops all shards after a final flush bounded by the given context.
@@ -100,38 +117,30 @@ func (s *Sender) Close(flushCtx context.Context) {
 	}
 }
 
-// shard is one hash-partitioned queue with a single worker and a circuit breaker.
+// shard is one hash-partitioned generation cache with a single worker and a
+// circuit breaker.
 type shard struct {
 	idx        int
-	queue      chan parser.Series
+	cache      *genCache
 	client     *Client
 	clock      *ClockMonitor
 	batch      *Batcher
 	cfg        *config.RemoteWriteConfig
-	metrics    *observation.Metrics
+	dm         *observation.DestMetrics
 	logger     *slog.Logger
 	stopCh     chan struct{}
 	open       atomic.Bool
 	failures   int
-	pending    atomic.Int64
-	maxPending int64
-	dm         *observation.DestMetrics
 	shardLabel string
 }
 
 // breakerThreshold is the number of consecutive failed flushes that opens the breaker.
 const breakerThreshold = 2
 
-// backpressurePoll is how often a blocked add re-checks the breaker state.
-const backpressurePoll = 20 * time.Millisecond
-
 func newShard(idx int, cfg *config.RemoteWriteConfig, client *Client, clock *ClockMonitor, dm *observation.DestMetrics, logger *slog.Logger) *shard {
-	maxPending := int64(cfg.Queue.MaxPendingSamples)
 	sh := &shard{
-		idx: idx,
-		// Slot bound: every queued element carries at least one sample; chunkier
-		// series are bounded by the pending counter.
-		queue:      make(chan parser.Series, maxPending),
+		idx:        idx,
+		cache:      newGenCache(cfg.Queue.MaxSeries),
 		client:     client,
 		clock:      clock,
 		batch:      newBatcher(cfg.Batch.Samples, cfg.Batch.Bytes, newMetadataCache()),
@@ -139,71 +148,41 @@ func newShard(idx int, cfg *config.RemoteWriteConfig, client *Client, clock *Clo
 		dm:         dm,
 		logger:     logger,
 		stopCh:     make(chan struct{}),
-		maxPending: maxPending,
 		shardLabel: strconv.Itoa(idx),
 	}
 	sh.setBreaker(false)
 	return sh
 }
 
-// setBreaker stores the breaker state and mirrors it into the gauge.
+// setBreaker stores the breaker state, mirrors it into the gauge and, when
+// opening, discards the cache (counted as breaker_open).
 func (sh *shard) setBreaker(open bool) {
 	sh.open.Store(open)
 	sh.dm.SetBreakerOpen(sh.shardLabel, open)
+	if open {
+		sh.cache.clear("breaker_open", sh.dm)
+	}
 }
 
-// updateQueueGauge mirrors the pending-sample count into the queue-length gauge.
-func (sh *shard) updateQueueGauge() {
-	sh.dm.SetQueueLength(sh.shardLabel, float64(sh.pending.Load()))
+func (sh *shard) updateGauges() {
+	sh.dm.SetQueueLength(sh.shardLabel, float64(sh.cache.pendingSamples()))
+	sh.dm.SetCacheSeries(sh.shardLabel, float64(sh.cache.size()))
 }
 
-// tryAdd attempts a non-blocking enqueue. (true, false): queued.
-// (false, true): queue full but remote healthy (retryable by a bounded wait).
-// (false, false): breaker open or clock gate closed — already counted as
-// dropped here; callers must not double-count.
-func (sh *shard) tryAdd(series parser.Series) (accepted, congested bool) {
-	n := int64(len(series.Samples) + len(series.Histogram))
-	// Environment error confirmed: fail fast, no queuing.
+// tryAddBatch merges a batch after the shard gates. Gates reject with the
+// drop counted here; the merge counts superseded and series_overflow itself.
+func (sh *shard) tryAddBatch(batch []parser.Series) (accepted, congested bool) {
+	n := batchSamples(batch)
 	if sh.open.Load() {
 		sh.dm.AddDrop("breaker_open", float64(n))
 		return false, false
 	}
-	// Clock gate closed: the local clock is untrustworthy, nothing is enqueued.
 	if !sh.clock.allowed() {
 		sh.dm.AddDrop("clock_skew", float64(n))
 		return false, false
 	}
-	if sh.pending.Load()+n <= sh.maxPending {
-		select {
-		case sh.queue <- series:
-			sh.pending.Add(n)
-			return true, false
-		default:
-			// Slot raced away; caller falls back to the bounded wait.
-		}
-	}
-	return false, true
-}
-
-func (sh *shard) add(ctx context.Context, series parser.Series) bool {
-	for {
-		accepted, congested := sh.tryAdd(series)
-		if accepted || !congested {
-			return accepted
-		}
-		// Backpressure: wait for the worker to make room, interruptible by
-		// producer ctx and shutdown.
-		select {
-		case <-ctx.Done():
-			sh.dm.AddDrop("queue_full", float64(len(series.Samples)+len(series.Histogram)))
-			return false
-		case <-sh.stopCh:
-			sh.dm.AddDrop("queue_full", float64(len(series.Samples)+len(series.Histogram)))
-			return false
-		case <-time.After(backpressurePoll):
-			// Re-check breaker state and budget.
-		}
-	}
+	sh.cache.merge(batch, sh.dm)
+	return true, false
 }
 
 func (sh *shard) stop() { close(sh.stopCh) }
@@ -228,9 +207,10 @@ func (sh *shard) run(wg *sync.WaitGroup) {
 	defer probeTicker.Stop()
 
 	for {
-		sh.updateQueueGauge()
+		sh.updateGauges()
 		if sh.open.Load() {
-			// Breaker open: no batching or sending; wait for the next probe.
+			// Breaker open: the gate rejects merges, the cache is empty;
+			// wait for the next probe.
 			select {
 			case <-probeTicker.C:
 				sh.probe()
@@ -242,35 +222,39 @@ func (sh *shard) run(wg *sync.WaitGroup) {
 			continue
 		}
 		select {
-		case series := <-sh.queue:
-			sh.pending.Add(-int64(len(series.Samples) + len(series.Histogram)))
-			// Residue enqueued before the gate closed: discard, never send.
-			if !sh.clock.allowed() {
-				sh.dm.AddDrop("clock_skew", float64(len(series.Samples)+len(series.Histogram)))
-				continue
-			}
-			sh.batch.Add(series)
-			if sh.batch.ShouldFlush() {
-				ok, _ := sh.flush(context.Background())
-				sh.afterFlush(ok)
-			}
 		case <-ticker.C:
 			if !sh.clock.allowed() {
-				// Gated: discard batched and queued data, keep draining.
-				sh.dropAll("clock_skew")
+				// Gated: discard unsent data, keep the loop running.
+				sh.cache.clear("clock_skew", sh.dm)
 				continue
 			}
-			if !sh.batch.Empty() {
-				ok, _ := sh.flush(context.Background())
-				sh.afterFlush(ok)
-			}
+			sh.flushDirty()
 		case <-probeTicker.C: // drain open-state ticks
 		case <-sh.stopCh:
-			// Drain what is already queued, then a final flush.
+			// Drain what is unsent, then a final flush.
 			sh.drainAndFlush()
 			return
 		}
 	}
+}
+
+// flushDirty snapshots the unsent generations into the batcher and sends
+// whatever crosses the batch thresholds; the tail goes out on the same tick
+// so data waits at most one flush interval in the cache.
+func (sh *shard) flushDirty() {
+	snap := sh.cache.snapshotDirty()
+	for _, s := range snap {
+		sh.batch.Add(s)
+		if sh.batch.ShouldFlush() {
+			ok, _ := sh.flush(context.Background())
+			sh.afterFlush(ok)
+		}
+	}
+	if sh.batch.Empty() {
+		return
+	}
+	ok, _ := sh.flush(context.Background())
+	sh.afterFlush(ok)
 }
 
 // afterFlush updates the circuit breaker after a closed-state flush.
@@ -282,84 +266,40 @@ func (sh *shard) afterFlush(ok bool) {
 	sh.failures++
 	if sh.failures >= breakerThreshold {
 		sh.setBreaker(true)
-		sh.dropAll("breaker_open")
 		sh.logger.Warn("remote write circuit breaker open; dropping data until probe succeeds",
 			"shard", sh.idx, "consecutive_failed_flushes", sh.failures)
 	}
 }
 
-// probe tests the remote while the breaker is open: everything queued since
-// the last probe forms one batch of fresh data; success closes the breaker
-// and delivers it, failure drops it. With no queued data an empty request
-// probes liveness, so recovery never depends on incoming data.
+// probe tests the remote while the breaker is open: an empty request probes
+// liveness, so recovery never depends on incoming data (the gate keeps the
+// cache empty while open).
 func (sh *shard) probe() {
-	// Gated: no data may be sent, including probe batches.
 	if !sh.clock.allowed() {
-		sh.dropAll("clock_skew")
 		return
 	}
-	for {
-		select {
-		case series := <-sh.queue:
-			sh.pending.Add(-int64(len(series.Samples) + len(series.Histogram)))
-			sh.batch.Add(series)
-		default:
-			if sh.batch.Empty() {
-				ok, _ := sh.client.Send(context.Background(), nil, 0)
-				if ok {
-					sh.setBreaker(false)
-					sh.failures = 0
-					sh.logger.Info("remote write recovered; circuit breaker closed", "shard", sh.idx)
-				}
-				return
-			}
-			if ok, _ := sh.flush(context.Background()); ok {
-				sh.setBreaker(false)
-				sh.failures = 0
-				sh.logger.Info("remote write recovered; circuit breaker closed", "shard", sh.idx)
-			} else {
-				sh.dropAll("breaker_open")
-			}
-			return
-		}
+	if ok, _ := sh.client.Send(context.Background(), nil, 0); ok {
+		sh.setBreaker(false)
+		sh.failures = 0
+		sh.logger.Info("remote write recovered; circuit breaker closed", "shard", sh.idx)
 	}
 }
 
-// drainAndFlush is the shutdown path: consume the queue, then flush once;
-// gated discards instead.
+// drainAndFlush is the shutdown path: send everything unsent, then a final
+// flush; gated discards instead.
 func (sh *shard) drainAndFlush() {
 	if !sh.clock.allowed() {
-		sh.dropAll("clock_skew")
+		sh.cache.clear("clock_skew", sh.dm)
 		return
 	}
-	for {
-		select {
-		case series := <-sh.queue:
-			sh.pending.Add(-int64(len(series.Samples) + len(series.Histogram)))
-			sh.batch.Add(series)
-		default:
+	snap := sh.cache.snapshotDirty()
+	for _, s := range snap {
+		sh.batch.Add(s)
+		if sh.batch.ShouldFlush() {
 			sh.flush(context.Background())
-			return
 		}
 	}
-}
-
-// dropAll discards everything queued and batched, counted under reason.
-func (sh *shard) dropAll(reason string) {
-	n := sh.batch.SampleCount()
-	sh.batch.Reset()
-	for {
-		select {
-		case s := <-sh.queue:
-			n += len(s.Samples) + len(s.Histogram)
-		default:
-			sh.pending.Store(0)
-			if n > 0 {
-				sh.dm.AddDrop(reason, float64(n))
-			}
-			return
-		}
-	}
+	sh.flush(context.Background())
 }
 
 // flush builds and sends the current batch, returning whether the remote

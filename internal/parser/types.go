@@ -47,4 +47,9 @@ type Series struct {
 	Histogram []HistogramValue // reserved for protobuf exposition support
 	Exemplars []Exemplar
 	Metadata  *Metadata
+	// ScrapeTS is the generation stamp: the scrape start (milliseconds) of
+	// the round this data belongs to. The sender's generation cache keeps
+	// only the latest stamp per series: a newer stamp overwrites the old
+	// generation, an equal stamp merges. Zero means unstamped and merges.
+	ScrapeTS int64
 }

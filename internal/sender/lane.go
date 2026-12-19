@@ -53,12 +53,14 @@ func NewClockLane(cfg *config.RemoteWriteConfig, metrics *observation.Metrics, l
 	}, nil
 }
 
-// Add sends one series synchronously, bounded by the scrape ctx. Returns
-// false only when ctx is done; a failed send is dropped and logged, not
-// counted — one sample per clock_check interval.
-func (l *ClockLane) Add(ctx context.Context, series parser.Series) bool {
+// Add sends one batch synchronously as a single request, bounded by the
+// scrape ctx. Returns false only when ctx is done; a failed send is
+// dropped and logged, not counted — one sample per clock_check interval.
+func (l *ClockLane) Add(ctx context.Context, series []parser.Series) bool {
 	l.batcher.Reset()
-	l.batcher.Add(series)
+	for _, s := range series {
+		l.batcher.Add(s)
+	}
 	body, stats, err := l.batcher.Build()
 	if err != nil {
 		l.logger.Warn("building clock lane request", "error", err)
@@ -87,9 +89,9 @@ func NewClockLaneFanout(lanes []*ClockLane) *ClockLaneFanout {
 	return &ClockLaneFanout{lanes: lanes}
 }
 
-// Add sends the series through every lane in order and returns the logical
+// Add sends the batch through every lane in order and returns the logical
 // AND of the deliveries; a failed lane does not fail the fanout.
-func (f *ClockLaneFanout) Add(ctx context.Context, series parser.Series) bool {
+func (f *ClockLaneFanout) Add(ctx context.Context, series []parser.Series) bool {
 	all := true
 	for _, l := range f.lanes {
 		if !l.Add(ctx, series) {

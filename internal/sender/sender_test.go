@@ -60,7 +60,7 @@ func rwCfg(url string, mutate func(*config.RemoteWriteConfig)) *config.RemoteWri
 		Headers: map[string]string{"X-Custom": "v1"},
 		Timeout: model.Duration(30 * time.Second),
 		Shards:  4,
-		Queue:   config.QueueConfig{MaxPendingSamples: 10000},
+		Queue:   config.QueueConfig{MaxSeries: 10000},
 		Batch: config.BatchConfig{
 			Samples:       2000,
 			Bytes:         4 << 20,
@@ -359,7 +359,7 @@ func TestSenderReservedHeadersAndDelivery(t *testing.T) {
 		t.Fatalf("New: %v", err)
 	}
 
-	ok := s.Add(context.Background(), seriesOf("e2e_metric", parser.Sample{Value: 42, Timestamp: 1700000000000}))
+	ok := s.Add(context.Background(), []parser.Series{seriesOf("e2e_metric", parser.Sample{Value: 42, Timestamp: 1700000000000})})
 	if !ok {
 		t.Fatal("Add returned false")
 	}
@@ -463,64 +463,73 @@ func TestClientRetriesExhaustedDrops(t *testing.T) {
 	}
 }
 
-func TestShardBackpressure(t *testing.T) {
-	// White-box, no worker: the queue is purely a buffer. While the breaker
-	// is closed a full queue blocks the producer (backpressure) until its
-	// context gives up or room appears — queued data is never silently
-	// evicted. With the breaker open the add fails fast.
+func TestShardGenerationCache(t *testing.T) {
+	// White-box, no worker: the cache keeps only the latest generation per
+	// series. The cap bounds the entry count (an overflowing insert evicts
+	// the least-recently-scraped entry, counted series_overflow), a newer
+	// generation overwrites the old one (counted superseded), and the
+	// breaker gate fails fast.
 	m := newTestMetrics()
 	cfg := rwCfg("http://unused.invalid", func(c *config.RemoteWriteConfig) {
-		c.Queue.MaxPendingSamples = 4
+		c.Queue.MaxSeries = 2
 	})
 	dm := destMetrics(m)
 	sh := newShard(0, cfg, nil, nil, dm, testLogger())
-	for i := 0; i < 4; i++ {
-		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-		ok := sh.add(ctx, seriesOf("bp_metric", parser.Sample{Value: float64(i), Timestamp: int64(i)}))
-		cancel()
-		if !ok {
-			t.Fatalf("add %d: must be accepted", i)
+
+	stamped := func(name string, scrapeTS int64, v float64) parser.Series {
+		return parser.Series{
+			Labels:   lb("__name__", name),
+			Samples:  []parser.Sample{{Value: v, Timestamp: scrapeTS}},
+			ScrapeTS: scrapeTS,
 		}
 	}
-	if len(sh.queue) != 4 {
-		t.Fatalf("queue len = %d, want 4 (budget)", len(sh.queue))
+
+	if ok, _ := sh.tryAddBatch([]parser.Series{stamped("m1", 100, 1), stamped("m2", 200, 2)}); !ok {
+		t.Fatal("the first two series must be accepted within the cap")
 	}
-	sh.updateQueueGauge()
-	if n := testutil.ToFloat64(m.ShardQueueLength.WithLabelValues("d", "0")); n != 4 {
-		t.Errorf("shard queue length = %v, want 4", n)
+	sh.updateGauges()
+	if n := testutil.ToFloat64(m.ShardQueueLength.WithLabelValues("d", "0")); n != 2 {
+		t.Errorf("shard queue length = %v, want 2 pending samples", n)
 	}
-	if n := testutil.ToFloat64(m.BreakerOpen.WithLabelValues("d", "0")); n != 0 {
-		t.Errorf("breaker open = %v, want 0 (closed)", n)
+	if n := testutil.ToFloat64(m.CacheSeries.WithLabelValues("d", "0")); n != 2 {
+		t.Errorf("cache series = %v, want 2", n)
 	}
 
-	// Queue full, breaker closed: the producer waits, then gives up on ctx
-	// cancellation and the drop is counted queue_full.
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
-	defer cancel()
-	start := time.Now()
-	if sh.add(ctx, seriesOf("bp_metric", parser.Sample{Value: 99, Timestamp: 99})) {
-		t.Fatalf("add past budget with no worker must fail after waiting")
+	// A third series overflows the cap: the oldest generation (m1) is
+	// evicted and its unsent sample counts as series_overflow.
+	if ok, _ := sh.tryAddBatch([]parser.Series{stamped("m3", 300, 3)}); !ok {
+		t.Fatal("the merge of a new series must be accepted")
 	}
-	if elapsed := time.Since(start); elapsed < 40*time.Millisecond {
-		t.Errorf("add returned after %v; it must have waited for the worker, not dropped instantly", elapsed)
+	if n := sh.cache.size(); n != 2 {
+		t.Errorf("cache size = %d, want 2 (cap enforced)", n)
 	}
-	if n := testutil.ToFloat64(m.DroppedSamples.WithLabelValues("d", "queue_full")); n != 1 {
-		t.Errorf("queue_full dropped = %v, want 1", n)
+	if n := testutil.ToFloat64(m.DroppedSamples.WithLabelValues("d", "series_overflow")); n != 1 {
+		t.Errorf("series_overflow = %v, want 1", n)
 	}
 
-	// Breaker open (environment error): fail fast, no waiting. The state is
-	// mirrored into the promwriter_shard_breaker_open gauge.
+	// A newer generation of m2 overwrites it: the unsent old generation
+	// counts as superseded.
+	if ok, _ := sh.tryAddBatch([]parser.Series{stamped("m2", 400, 4)}); !ok {
+		t.Fatal("the overwrite merge must be accepted")
+	}
+	if n := testutil.ToFloat64(m.DroppedSamples.WithLabelValues("d", "superseded")); n != 1 {
+		t.Errorf("superseded = %v, want 1", n)
+	}
+
+	// Mark everything sent so the breaker-open clear below counts nothing.
+	_ = sh.cache.snapshotDirty()
+
+	// Breaker open (environment error): the gate fails fast, the drop is
+	// counted, and the state is mirrored into the gauge.
 	sh.setBreaker(true)
 	if n := testutil.ToFloat64(m.BreakerOpen.WithLabelValues("d", "0")); n != 1 {
 		t.Errorf("breaker open = %v, want 1 (open)", n)
 	}
-	ctx2, cancel2 := context.WithTimeout(context.Background(), 50*time.Millisecond)
-	defer cancel2()
-	if sh.add(ctx2, seriesOf("bp_metric", parser.Sample{Value: 100, Timestamp: 100})) {
-		t.Fatalf("add with breaker open must be dropped immediately")
+	if ok, _ := sh.tryAddBatch([]parser.Series{stamped("m3", 500, 5)}); ok {
+		t.Fatal("add with breaker open must be rejected immediately")
 	}
 	if n := testutil.ToFloat64(m.DroppedSamples.WithLabelValues("d", "breaker_open")); n != 1 {
-		t.Errorf("breaker_open dropped = %v, want 1", n)
+		t.Errorf("breaker_open = %v, want 1", n)
 	}
 }
 
@@ -554,7 +563,7 @@ func TestSenderBreakerDropsAndRecovers(t *testing.T) {
 
 	cfg := rwCfg(srv.URL, func(c *config.RemoteWriteConfig) {
 		c.Shards = 1
-		c.Queue.MaxPendingSamples = 8
+		c.Queue.MaxSeries = 8
 		c.Batch.Samples = 1 << 30 // no threshold flush
 		c.Batch.Bytes = 1 << 30
 		c.Batch.FlushInterval = model.Duration(10 * time.Millisecond)
@@ -572,12 +581,12 @@ func TestSenderBreakerDropsAndRecovers(t *testing.T) {
 	}
 	defer s.Close(context.Background())
 
-	// During the outage the worker is blocked in Send; the queue briefly
-	// backpressures the producers, then two failed flushes open the breaker
-	// and everything queued is dropped (fail fast, no accumulation).
+	// During the outage the worker's flushes fail; two failed flushes open
+	// the breaker and the cached generations are dropped (fail fast, no
+	// accumulation). The merge itself never blocks the producers.
 	for i := 0; i < 40; i++ {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		s.Add(ctx, seriesOf("breaker_metric", parser.Sample{Value: float64(i), Timestamp: int64(i)}))
+		s.Add(ctx, []parser.Series{seriesOf("breaker_metric", parser.Sample{Value: float64(i), Timestamp: int64(i)})})
 		cancel()
 		time.Sleep(2 * time.Millisecond)
 	}
@@ -587,7 +596,7 @@ func TestSenderBreakerDropsAndRecovers(t *testing.T) {
 	time.Sleep(400 * time.Millisecond)
 	for i := 40; i < 45; i++ {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		s.Add(ctx, seriesOf("breaker_metric", parser.Sample{Value: float64(i), Timestamp: int64(i)}))
+		s.Add(ctx, []parser.Series{seriesOf("breaker_metric", parser.Sample{Value: float64(i), Timestamp: int64(i)})})
 		cancel()
 		time.Sleep(2 * time.Millisecond)
 	}
@@ -605,7 +614,7 @@ func TestSenderBreakerDropsAndRecovers(t *testing.T) {
 	deadline := time.Now().Add(3 * time.Second)
 	for {
 		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-		accepted := s.Add(ctx, seriesOf("breaker_metric", parser.Sample{Value: 100, Timestamp: 100}))
+		accepted := s.Add(ctx, []parser.Series{seriesOf("breaker_metric", parser.Sample{Value: 100, Timestamp: 100})})
 		cancel()
 		if accepted {
 			break
@@ -672,44 +681,37 @@ func TestClient4xxDropReasons(t *testing.T) {
 	}
 }
 
-func TestShardTryAdd(t *testing.T) {
-	// The three tryAdd outcomes the egress fanout depends on: budget
-	// available (accepted, no count), queue full (congested, no count),
-	// breaker open or clock gated (refused, counted exactly once there).
+func TestShardTryAddBatchGates(t *testing.T) {
+	// The tryAddBatch outcomes the egress fanout depends on: accepted
+	// (merged, no count), breaker open or clock gated (refused, counted
+	// exactly once there). Congested is always false: there is no queue.
 	m := newTestMetrics()
-	cfg := rwCfg("http://unused.invalid", func(c *config.RemoteWriteConfig) {
-		c.Queue.MaxPendingSamples = 1
-	})
+	cfg := rwCfg("http://unused.invalid", nil)
 	dm := destMetrics(m)
 	client := NewClient(cfg.URL, nil, time.Second, 1, time.Millisecond, 5*time.Millisecond, dm, testLogger())
 	sh := newShard(0, cfg, client, nil, dm, testLogger())
 
-	// Budget available: accepted, not congested.
+	// Gates open: the batch merges.
 	s1 := seriesOf("ta", parser.Sample{Value: 1, Timestamp: 1})
-	if accepted, congested := sh.tryAdd(s1); !accepted || congested {
-		t.Fatalf("tryAdd = %v/%v, want accepted/not congested", accepted, congested)
+	if accepted, congested := sh.tryAddBatch([]parser.Series{s1}); !accepted || congested {
+		t.Fatalf("tryAddBatch = %v/%v, want accepted/not congested", accepted, congested)
 	}
 
-	// Queue full (no worker draining): congested — retryable, uncounted.
-	s2 := seriesOf("ta", parser.Sample{Value: 2, Timestamp: 2})
-	if accepted, congested := sh.tryAdd(s2); accepted || !congested {
-		t.Fatalf("tryAdd = %v/%v, want refused/congested", accepted, congested)
-	}
-	if n := testutil.ToFloat64(m.DroppedSamples.WithLabelValues("d", "queue_full")); n != 0 {
-		t.Errorf("queue_full counted %v on tryAdd, want 0 (counting happens on the bounded wait giving up)", n)
-	}
+	// Mark the merged batch sent so the breaker-open clear below counts
+	// nothing (its counting is covered by TestShardGenerationCache).
+	_ = sh.cache.snapshotDirty()
 
-	// Breaker open: refused, non-congested, counted breaker_open.
+	// Breaker open: refused, counted breaker_open (1 sample in the batch).
 	sh.setBreaker(true)
-	s3 := seriesOf("ta", parser.Sample{Value: 3, Timestamp: 3})
-	if accepted, congested := sh.tryAdd(s3); accepted || congested {
-		t.Fatalf("tryAdd = %v/%v, want refused/not congested with breaker open", accepted, congested)
+	s2 := seriesOf("ta", parser.Sample{Value: 2, Timestamp: 2})
+	if accepted, congested := sh.tryAddBatch([]parser.Series{s2}); accepted || congested {
+		t.Fatalf("tryAddBatch = %v/%v, want refused/not congested with breaker open", accepted, congested)
 	}
 	if n := testutil.ToFloat64(m.DroppedSamples.WithLabelValues("d", "breaker_open")); n != 1 {
 		t.Errorf("breaker_open counted %v, want 1", n)
 	}
 
-	// Clock gate closed: refused, non-congested, counted clock_skew.
+	// Clock gate closed: refused, counted clock_skew.
 	mon, err := NewClockMonitor([]*config.RemoteWriteConfig{cfg}, clockCfg(time.Minute, time.Second), testLogger())
 	if err != nil {
 		t.Fatalf("NewClockMonitor: %v", err)
@@ -717,8 +719,8 @@ func TestShardTryAdd(t *testing.T) {
 	t.Cleanup(mon.cancel)
 	mon.allow.Store(false)
 	sh2 := newShard(1, cfg, client, mon, dm, testLogger())
-	if accepted, congested := sh2.tryAdd(s1); accepted || congested {
-		t.Fatalf("tryAdd = %v/%v, want refused/not congested with the gate closed", accepted, congested)
+	if accepted, congested := sh2.tryAddBatch([]parser.Series{s1}); accepted || congested {
+		t.Fatalf("tryAddBatch = %v/%v, want refused/not congested with the gate closed", accepted, congested)
 	}
 	if n := testutil.ToFloat64(m.DroppedSamples.WithLabelValues("d", "clock_skew")); n != 1 {
 		t.Errorf("clock_skew counted %v, want 1", n)

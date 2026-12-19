@@ -40,21 +40,21 @@ promwriter 是一个基于 Prometheus Remote Write 2.0 协议的指标转发器�
 ### 资源模型
 
 - 全链路流式处理：下载、解析、转发重叠执行，内存占用不随目标响应规模增长，单轮数十 MB 的目标可在受限的容器资源配额内稳定运行。
-- 常驻内存地板由 shard 队列预算决定：队列槽位按 `queue.max_pending_samples`（默认 10000/分片）预分配，每目的地 ≈ `shards` × 1MB（默认 1 分片 ≈ 1MB），与负载无关；深突发部署按 design.md §5.1 部署画像调高。
+- 发送侧内存按 series 基数封顶：每分片代缓存仅驻留各 series 的最新一代（`queue.max_series` 界条目数，默认 100000/分片，约 250B/条，按需增长无预分配地板），与积压深度、接收端抖动时长无关；预期基数更高的部署按 design.md §5.1 部署画像调高。
 - 容器部署建议设置 `GOMEMLIMIT`（如资源配额的 90%）：Go 运行时据此在限额内主动收缩堆，避免 RSS 逼近配额被 OOM 终止；进程不默认设定该值，以免活堆超限时触发持续 GC。
 - 单二进制文件，无运行时外部依赖；发布版本覆盖 darwin/arm64、linux/amd64、linux/arm64 三个平台。
 
 ### 可靠性语义
 
-- 允许数据损失，但损失完全可观测：每个被丢弃的样本按原因（队列放弃、熔断丢弃、时钟漂移、4xx 拒绝、重试耗尽等）计数并携带 `destination` 标签，指标随数据推送至远端，可直接配置告警。
-- **多目的地高可用**：`remote_write` 为目的地列表（每条目独立 URL、认证、队列、熔断、批量参数）。扇出采用两阶段：健康目的地零等待入队（快者优先），拥塞目的地最多等待 `queue.max_wait`（默认 1s）后按 `queue_full` 丢弃——任一接收端故障或拥塞均不影响其余目的地收数。完整设计见 [docs/remote-write-ha.md](docs/remote-write-ha.md)。
-- 远端过载与远端故障采取不同策略：远端仅响应缓慢时，数据在队列中等待，抓取速率自动降低（背压传导），不丢弃数据；远端确认故障时，熔断器打开，快速丢弃积压并周期探测，远端恢复后自动关闭熔断恢复正常推送。
-- 本地时钟漂移防护（顶层 `clock_check`，默认开启）：全局单例每周期按轮转顺序探测各目的地接收端（读取 HTTP Date 响应头，测量误差上限约为 rtt/2 + 1s），取首个成功读数。偏差超过阈值（默认 5m，对齐 Prometheus 查询侧 lookback-delta 默认值）时拒绝发送并清空队列，防止虚机快照还原后时钟未校准阶段产生乱序样本；偏差回落或探测恢复后自动恢复发送，门控期间抓取照常运行。连续 2 个全失败周期（UNKNOWN）同样关闭发送。
+- 允许数据损失，但损失完全可观测：每个被丢弃的样本按原因（代覆盖、基数超界、熔断丢弃、时钟漂移、4xx 拒绝、重试耗尽等）计数并携带 `destination` 标签，指标随数据推送至远端，可直接配置告警。
+- **多目的地高可用**：`remote_write` 为目的地列表（每条目独立 URL、认证、缓存预算、熔断、批量参数）。扇出为单阶段非阻塞合并：抓取数据整批原子合并进各目的地的代缓存（快者优先，生产者永不等待），任一接收端故障或拥塞均不影响其余目的地收数。完整设计见 [docs/remote-write-ha.md](docs/remote-write-ha.md)。
+- 远端过载与远端故障采取不同策略：远端仅响应缓慢时，代缓存持续保留最新一轮数据并按接收端自身节奏发送（丢旧保新：滞留旧代由下一轮抓取覆盖，计 `superseded`），接收端恢复后立即获得最新数据，抓取速率不受影响；远端确认故障时，熔断器打开，快速丢弃积压并周期探测，远端恢复后自动关闭熔断恢复正常推送。
+- 本地时钟漂移防护（顶层 `clock_check`，默认开启）：全局单例每周期按轮转顺序探测各目的地接收端（读取 HTTP Date 响应头，测量误差上限约为 rtt/2 + 1s），取首个成功读数。偏差超过阈值（默认 5m，对齐 Prometheus 查询侧 lookback-delta 默认值）时拒绝发送并清空各目的地代缓存，防止虚机快照还原后时钟未校准阶段产生乱序样本；偏差回落或探测恢复后自动恢复发送，门控期间抓取照常运行。连续 2 个全失败周期（UNKNOWN）同样关闭发送。
 - 支持热加载（SIGHUP 或 `POST /-/reload`）：新配置校验失败时保持旧配置继续运行，配置错误不会中断采集。
 
 ### 可观测性
 
-- 自监控指标默认随业务数据推送至远端，包括丢弃原因、队列水位、熔断状态、flush 耗时等，排障无需访问运行主机。发送侧指标均携带 `destination` 标签（取 remote_write 条目 name），可按目的地独立聚合；`promwriter_egress_wait_seconds{destination}` 直方图度量扇出阶段二的入队等待耗时，用于区分"单目的地排水慢"（仅该目的地出现高等待）与"总体吞吐不足"（全部目的地同步出现高等待）。
+- 自监控指标默认随业务数据推送至远端，包括丢弃原因、缓存水位（未发送代样本数与驻留 series 数）、熔断状态、flush 耗时等，排障无需访问运行主机。发送侧指标均携带 `destination` 标签（取 remote_write 条目 name），可按目的地独立聚合；`promwriter_egress_wait_seconds{destination}` 直方图度量扇出对代缓存的合并耗时（微秒级），该值持续增长标示基数逼近 `queue.max_series` 或分片锁竞争；`promwriter_shard_cache_series{destination,shard}` 度量按代驻留的 series 数，接近 `max_series` 时应调高预算。
 - 时钟偏差指标（`promwriter_clock_deviation_seconds`，绝对值）由内置 `promwriter-clock` 抓取作业经独立旁路推送，在时钟门控关闭期间仍以服务端时间戳持续上报，不受本地时钟跳变影响，可直接用于门控与探测失联告警。该序列的标签可经 `clock_check` 下的 `labels` / `relabel_configs` / `metric_relabel_configs` 配置，语法与语义同普通抓取作业；`external_labels` 照常生效。
 
 ## 快速开始
@@ -106,8 +106,8 @@ internal/
   relabel/     labels ⇄ VM prompb.Label 转换 + relabel 结果 LRU 缓存
   sink/        appender（honor 合并、VM metric relabel、limits、
                水位线微批、staleness 跟踪）
-  sender/      RW2 发送：多目的地扇出（两阶段 fanout）、每目的地
-               shard 队列/背压/熔断、批构建（symbol 表）、
+  sender/      RW2 发送：多目的地扇出（单阶段非阻塞 fanout）、每目的地
+               shard 代缓存/熔断、批构建（symbol 表）、
                HTTP 客户端（重试矩阵）、时钟探测旁路（lane）
   observation/ promwriter_* 自监控指标
 ```

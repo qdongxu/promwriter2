@@ -56,9 +56,10 @@ type AppenderParams struct {
 }
 
 // Egress is a sink's delivery boundary, implemented by the queued and
-// clock-gated *sender.Sender and the direct *sender.ClockLane.
+// clock-gated *sender.Sender and the direct *sender.ClockLane. Add merges
+// one batch atomically; the return is the per-destination logical AND.
 type Egress interface {
-	Add(ctx context.Context, series parser.Series) bool
+	Add(ctx context.Context, series []parser.Series) bool
 }
 
 // Sink owns the sender-facing pipeline state.
@@ -87,7 +88,7 @@ type batchEntry struct {
 type Appender struct {
 	sink    *Sink
 	params  AppenderParams
-	dataCtx context.Context // scrape ctx: bounds backpressure waits in flush
+	dataCtx context.Context // scrape ctx, passed through to the egress merge
 
 	batch   map[uint64][]*batchEntry // label hash → entries (slice for collision safety)
 	nSample int
@@ -104,8 +105,9 @@ type Appender struct {
 	finished bool
 }
 
-// NewAppender starts a scrape transaction. ctx bounds the backpressure
-// wait in flush; the scrape timeout cancels it.
+// NewAppender starts a scrape transaction. ctx is passed through to the
+// egress merge; the merge is non-blocking, so the scrape timeout does not
+// bound any wait.
 func (s *Sink) NewAppender(ctx context.Context, p AppenderParams) *Appender {
 	return &Appender{
 		sink:    s,
@@ -314,25 +316,29 @@ func (a *Appender) checkLimits(final labels.Labels) error {
 	return nil
 }
 
-// flush sends the micro-batch to the sender, blocking on backpressure
-// within the scrape context. Add's return is not consulted: drops are
-// counted once on the destination side.
+// flush sends the whole micro-batch to the sender as one atomic merge.
+// Every series is stamped with the scrape's start timestamp: the egress
+// generation cache overwrites same-series data from older scrapes. Add's
+// return is not consulted: drops are counted once on the destination side.
 func (a *Appender) flush() {
 	if len(a.batch) == 0 {
 		return
 	}
+	out := make([]parser.Series, 0, a.nSeries)
 	for h, entries := range a.batch {
 		for _, e := range entries {
 			md := a.familyMetadata(e.labels)
-			a.sink.sender.Add(a.dataCtx, parser.Series{
+			out = append(out, parser.Series{
 				Labels:    e.labels,
 				Samples:   e.samples,
 				Exemplars: e.exemplars,
 				Metadata:  md,
+				ScrapeTS:  a.params.ScrapeStartTS,
 			})
 		}
 		delete(a.batch, h)
 	}
+	a.sink.sender.Add(a.dataCtx, out)
 	a.nSample = 0
 	a.nSeries = 0
 }
@@ -396,9 +402,10 @@ func (a *Appender) Rollback() {
 func (a *Appender) Stats() Stats { return a.stats }
 
 // Emit sends one sample directly, bypassing relabeling and limits (health
-// samples, staleness markers); external labels still apply. ctx bounds the
-// backpressure wait; pass a long-lived ctx for samples that must survive a
-// failed scrape (up=0).
+// samples, staleness markers); external labels still apply. The egress merge
+// is non-blocking, so ctx does not bound any wait; it stays in the
+// interface for compatibility. The sample's own timestamp acts as its
+// generation stamp.
 func (s *Sink) Emit(ctx context.Context, lset labels.Labels, v float64, ts int64) {
 	final := lset
 	if s.externalLabels.Len() > 0 {
@@ -411,8 +418,9 @@ func (s *Sink) Emit(ctx context.Context, lset labels.Labels, v float64, ts int64
 		})
 		final = lb.Labels()
 	}
-	s.sender.Add(ctx, parser.Series{
-		Labels:  final,
-		Samples: []parser.Sample{{Value: v, Timestamp: ts}},
-	})
+	s.sender.Add(ctx, []parser.Series{{
+		Labels:   final,
+		Samples:  []parser.Sample{{Value: v, Timestamp: ts}},
+		ScrapeTS: ts,
+	}})
 }

@@ -135,11 +135,11 @@ func newEnv(t *testing.T) *testEnv {
 	cfg := &config.RemoteWriteConfig{
 		URL:    cap.srv.URL,
 		Shards: 1,
-		Queue:  config.QueueConfig{MaxPendingSamples: 10000},
+		Queue:  config.QueueConfig{MaxSeries: 10000},
 		Batch: config.BatchConfig{
-			Samples:       1, // flush on every shard Add
+			Samples:       1 << 30, // single request per flush tick
 			Bytes:         1 << 30,
-			FlushInterval: model.Duration(5 * time.Second),
+			FlushInterval: model.Duration(20 * time.Millisecond),
 			FlushJitter:   0,
 		},
 		Retry:          config.RetryConfig{Attempts: 1, MinBackoff: model.Duration(time.Millisecond), MaxBackoff: model.Duration(2 * time.Millisecond)},
@@ -298,7 +298,7 @@ func TestAppendExternalLabels(t *testing.T) {
 	reg := prometheus.NewRegistry()
 	metrics := observation.New(reg)
 	cfg := &config.RemoteWriteConfig{
-		URL: cap.srv.URL, Shards: 1, Queue: config.QueueConfig{MaxPendingSamples: 100},
+		URL: cap.srv.URL, Shards: 1, Queue: config.QueueConfig{MaxSeries: 100},
 		Batch:  config.BatchConfig{Samples: 1, Bytes: 1 << 30, FlushInterval: model.Duration(5 * time.Second)},
 		Retry:  config.RetryConfig{Attempts: 1},
 		Timeout: model.Duration(30 * time.Second),

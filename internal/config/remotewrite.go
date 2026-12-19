@@ -127,29 +127,25 @@ func (c *ClockCheckConfig) IsEnabled() bool {
 	return *c.Enabled
 }
 
-// QueueConfig configures a single shard's queue.
+// QueueConfig configures a single shard's generation cache.
 type QueueConfig struct {
-	// MaxPendingSamples is the per-shard budget in samples for data queued
-	// but not yet handed to the batcher. While the remote is healthy the
-	// queue acts as a shock absorber for scrape bursts: a full queue
-	// back-pressures the producers (scrapes slow down, no data is lost)
-	// instead of dropping. Data is only dropped when the circuit breaker
-	// confirms a failing remote (fail fast) or the producer gives up
-	// (scrape timeout/shutdown). Default 10000 (per shard).
-	//
-	// The shard queue channel pre-allocates one slot per budgeted sample
-	// (~100 B each), so the budget also sets a fixed per-destination memory
-	// floor: shards x 10000 = ~1 MB at the default shard count. Deployments
-	// absorbing very large single-scrape bursts (e.g. kube-state-metrics
-	// scale) should raise this explicitly (4 x 50000 with shards: 4).
+	// MaxSeries is the per-shard cap on cached series entries. The cache
+	// holds only the latest generation per distinct label set, so the cap
+	// bounds memory by series cardinality (~250 B per entry) rather than
+	// by backlog depth or receiver jitter: slow receivers accumulate
+	// generations only until the next scrape overwrites them. When a new
+	// series would exceed the cap, entries with the oldest generation
+	// stamps are evicted and their unsent samples counted as
+	// series_overflow. Set it above the expected per-shard series
+	// cardinality. Default 100000 (per shard).
+	MaxSeries int `yaml:"max_series,omitempty"`
+	// MaxPendingSamples is deprecated: it maps to MaxSeries at load time
+	// (one sample per series per scrape keeps the orders of magnitude
+	// equal) and produces a warning. It has no effect of its own.
 	MaxPendingSamples int `yaml:"max_pending_samples,omitempty"`
-	// MaxWait bounds how long a producer waits for queue space on a
-	// congested-but-healthy destination (fanout phase two): beyond it the
-	// series is dropped for that destination as queue_full (fail fast),
-	// leaving the other destinations unaffected. It bounds time the same
-	// way MaxPendingSamples bounds memory. Default 1s; the historical
-	// single-destination wait (up to the scrape timeout) is restored by
-	// raising it above scrape_timeout.
+	// MaxWait is deprecated and has no effect: the generation-cache merge
+	// never blocks producers, so there is no wait to bound. It stays in
+	// the schema so old configurations keep loading.
 	MaxWait model.Duration `yaml:"max_wait,omitempty"`
 }
 
@@ -191,8 +187,12 @@ func (c *RemoteWriteConfig) applyDefaults() {
 	if c.Shards <= 0 {
 		c.Shards = 1
 	}
-	if c.Queue.MaxPendingSamples <= 0 {
-		c.Queue.MaxPendingSamples = 10000
+	if c.Queue.MaxSeries <= 0 {
+		if c.Queue.MaxPendingSamples > 0 {
+			c.Queue.MaxSeries = c.Queue.MaxPendingSamples
+		} else {
+			c.Queue.MaxSeries = 100000
+		}
 	}
 	if c.Batch.Samples <= 0 {
 		c.Batch.Samples = 2000
@@ -220,9 +220,6 @@ func (c *RemoteWriteConfig) applyDefaults() {
 	}
 	if c.FlushOnShutdown <= 0 {
 		c.FlushOnShutdown = model.Duration(15 * time.Second)
-	}
-	if c.Queue.MaxWait <= 0 {
-		c.Queue.MaxWait = model.Duration(time.Second)
 	}
 }
 
@@ -283,11 +280,8 @@ func (c *RemoteWriteConfig) validate() error {
 	if c.Batch.FlushJitter > c.Batch.FlushInterval {
 		return fmt.Errorf("remote_write.batch.flush_jitter must not exceed flush_interval")
 	}
-	if c.Queue.MaxPendingSamples < 256 {
-		return fmt.Errorf("remote_write.queue.max_pending_samples must be at least 256")
-	}
-	if c.Queue.MaxWait <= 0 {
-		return fmt.Errorf("remote_write.queue.max_wait must be positive")
+	if c.Queue.MaxSeries < 256 {
+		return fmt.Errorf("remote_write.queue.max_series must be at least 256")
 	}
 	if c.Retry.Attempts < 1 {
 		return fmt.Errorf("remote_write.retry.attempts must be at least 1")

@@ -25,6 +25,8 @@ type Metrics struct {
 	SentRequests *prometheus.CounterVec
 	// ShardQueueLength is the pending-sample count per destination and shard.
 	ShardQueueLength *prometheus.GaugeVec
+	// CacheSeries is the cached series-entry count per destination and shard.
+	CacheSeries *prometheus.GaugeVec
 	// BreakerOpen is the breaker state per destination and shard (1 = open).
 	BreakerOpen *prometheus.GaugeVec
 	// FlushDuration measures shard flushes by destination.
@@ -43,7 +45,7 @@ func New(reg prometheus.Registerer) *Metrics {
 	return &Metrics{
 		DroppedSamples: factory.NewCounterVec(prometheus.CounterOpts{
 			Name: "promwriter_dropped_samples_total",
-			Help: "Samples dropped by the lossy pipeline, by destination (empty: dropped before the egress fanout) and reason (queue_full, breaker_open, clock_skew, non_retryable, out_of_order, duplicate, retries_exhausted, scrape_rollback).",
+			Help: "Samples dropped by the lossy pipeline, by destination (empty: dropped before the egress fanout) and reason (superseded, series_overflow, breaker_open, clock_skew, non_retryable, out_of_order, duplicate, retries_exhausted, scrape_rollback).",
 		}, []string{"destination", "reason"}),
 		SentSamples: factory.NewCounterVec(prometheus.CounterOpts{
 			Name: "promwriter_sent_samples_total",
@@ -59,7 +61,11 @@ func New(reg prometheus.Registerer) *Metrics {
 		}, []string{"destination"}),
 		ShardQueueLength: factory.NewGaugeVec(prometheus.GaugeOpts{
 			Name: "promwriter_shard_queue_length",
-			Help: "Current number of pending samples per remote write destination and shard (queued, not yet delivered).",
+			Help: "Pending samples not yet delivered per remote write destination and shard (unsent generations in the shard cache).",
+		}, []string{"destination", "shard"}),
+		CacheSeries: factory.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "promwriter_shard_cache_series",
+			Help: "Cached series entries per remote write destination and shard: the latest generation of each distinct series (bounded by queue.max_series).",
 		}, []string{"destination", "shard"}),
 		BreakerOpen: factory.NewGaugeVec(prometheus.GaugeOpts{
 			Name: "promwriter_shard_breaker_open",
@@ -72,7 +78,7 @@ func New(reg prometheus.Registerer) *Metrics {
 		}, []string{"destination"}),
 		EgressWait: factory.NewHistogramVec(prometheus.HistogramOpts{
 			Name:    "promwriter_egress_wait_seconds",
-			Help:    "Duration of the egress fanout's bounded wait on congested destinations (capped by queue.max_wait), by destination.",
+			Help:    "Duration of the egress fanout's generation-cache merge per destination.",
 			Buckets: prometheus.ExponentialBuckets(0.001, 2, 12),
 		}, []string{"destination"}),
 		ScrapeDuration: factory.NewHistogramVec(prometheus.HistogramOpts{
@@ -140,12 +146,20 @@ func (d *DestMetrics) IncSentRequests() {
 	d.m.SentRequests.WithLabelValues(d.dest).Inc()
 }
 
-// SetQueueLength stores the current pending-sample count of one shard.
+// SetQueueLength stores one shard's pending-sample count.
 func (d *DestMetrics) SetQueueLength(shard string, n float64) {
 	if d == nil {
 		return
 	}
 	d.m.ShardQueueLength.WithLabelValues(d.dest, shard).Set(n)
+}
+
+// SetCacheSeries stores one shard's cached series-entry count.
+func (d *DestMetrics) SetCacheSeries(shard string, n float64) {
+	if d == nil {
+		return
+	}
+	d.m.CacheSeries.WithLabelValues(d.dest, shard).Set(n)
 }
 
 // SetBreakerOpen stores the breaker state of one shard (1 = open).

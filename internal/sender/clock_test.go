@@ -282,7 +282,7 @@ func TestClockLaneDeliversSeries(t *testing.T) {
 		Samples:  []parser.Sample{{Value: 12.5, Timestamp: ts}},
 		Metadata: &parser.Metadata{Type: model.MetricTypeGauge, Help: ClockDeviationHelp},
 	}
-	if !lane.Add(context.Background(), series) {
+	if !lane.Add(context.Background(), []parser.Series{series}) {
 		t.Fatal("Add must deliver while the context is alive")
 	}
 
@@ -314,7 +314,7 @@ func TestClockLaneSendFailureDrops(t *testing.T) {
 		t.Fatalf("NewClockLane: %v", err)
 	}
 	series := seriesOf(ClockDeviationMetric, parser.Sample{Value: 1, Timestamp: time.Now().UnixMilli()})
-	if !lane.Add(context.Background(), series) {
+	if !lane.Add(context.Background(), []parser.Series{series}) {
 		t.Fatal("Add reports delivery, not send success: false only on a canceled context")
 	}
 }
@@ -453,7 +453,7 @@ func TestClockLaneFanoutDeliversToAll(t *testing.T) {
 		Samples:  []parser.Sample{{Value: 12.5, Timestamp: ts}},
 		Metadata: &parser.Metadata{Type: model.MetricTypeGauge, Help: ClockDeviationHelp},
 	}
-	if !fan.Add(context.Background(), series) {
+	if !fan.Add(context.Background(), []parser.Series{series}) {
 		t.Fatal("fanout Add must deliver while the context is alive")
 	}
 	if len(*postsA) != 1 || len(*postsB) != 1 {
@@ -490,7 +490,7 @@ func TestClockLaneFanoutSurvivesDeadLane(t *testing.T) {
 	fan := NewClockLaneFanout([]*ClockLane{deadLane, mustLane(t, url, metrics)})
 
 	series := seriesOf(ClockDeviationMetric, parser.Sample{Value: 1, Timestamp: time.Now().UnixMilli()})
-	if !fan.Add(context.Background(), series) {
+	if !fan.Add(context.Background(), []parser.Series{series}) {
 		t.Fatal("Add must report delivery while the context is alive")
 	}
 	if len(*posts) != 1 {
@@ -520,7 +520,7 @@ func TestSenderClockGate(t *testing.T) {
 
 	// Gated: Add fails fast and counts the drop.
 	waitFor(t, 5*time.Second, func() bool {
-		return !s.Add(context.Background(), sample)
+		return !s.Add(context.Background(), []parser.Series{sample})
 	}, "Add must fail while the clock gate is closed")
 	if got := testutil.ToFloat64(metrics.DroppedSamples.WithLabelValues("d", "clock_skew")); got < 1 {
 		t.Errorf("dropped_samples{clock_skew} = %v, want >= 1", got)
@@ -529,7 +529,7 @@ func TestSenderClockGate(t *testing.T) {
 	// Clock calibrated: the next probe reopens the gate and Add succeeds.
 	offset.Store(0)
 	waitFor(t, 5*time.Second, func() bool {
-		return s.Add(context.Background(), sample)
+		return s.Add(context.Background(), []parser.Series{sample})
 	}, "Add must succeed after the clock gate reopens")
 
 	flushCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -556,32 +556,38 @@ func newGatedShard(t *testing.T) (*shard, *ClockMonitor, *observation.Metrics) {
 }
 
 func TestGatedDrainAndFlushDrops(t *testing.T) {
-	sh, _, metrics := newGatedShard(t)
-	sh.queue <- seriesOf("m", parser.Sample{Value: 1, Timestamp: 1})
-	sh.pending.Add(1)
+	sh, m, metrics := newGatedShard(t)
+	// Load the cache while the gate is open, then close it again.
+	m.allow.Store(true)
+	sh.tryAddBatch([]parser.Series{seriesOf("m", parser.Sample{Value: 1, Timestamp: 1})})
+	m.allow.Store(false)
 
 	sh.drainAndFlush()
 
 	if got := testutil.ToFloat64(metrics.DroppedSamples.WithLabelValues("d", "clock_skew")); got != 1 {
 		t.Errorf("dropped_samples{clock_skew} = %v, want 1", got)
 	}
-	if len(sh.queue) != 0 {
-		t.Errorf("queue length = %d, want 0", len(sh.queue))
+	if n := sh.cache.pendingSamples(); n != 0 {
+		t.Errorf("cache pending samples = %d, want 0", n)
 	}
 }
 
 func TestGatedProbeDropsWithoutSending(t *testing.T) {
 	sh, m, metrics := newGatedShard(t)
-	sh.queue <- seriesOf("m", parser.Sample{Value: 1, Timestamp: 1})
-	sh.pending.Add(1)
+	// Load the cache while the gate is open, then close it again.
+	m.allow.Store(true)
+	sh.tryAddBatch([]parser.Series{seriesOf("m", parser.Sample{Value: 1, Timestamp: 1})})
+	m.allow.Store(false)
 
 	sh.probe()
 
-	if got := testutil.ToFloat64(metrics.DroppedSamples.WithLabelValues("d", "clock_skew")); got != 1 {
-		t.Errorf("dropped_samples{clock_skew} = %v, want 1", got)
+	// A gated probe neither sends nor reopens anything: the cache stays
+	// pending for the run loop to discard on its next gated tick.
+	if got := testutil.ToFloat64(metrics.DroppedSamples.WithLabelValues("d", "clock_skew")); got != 0 {
+		t.Errorf("dropped_samples{clock_skew} = %v, want 0 (probe must not drop by itself)", got)
 	}
-	if len(sh.queue) != 0 {
-		t.Errorf("queue length = %d, want 0", len(sh.queue))
+	if n := sh.cache.pendingSamples(); n != 1 {
+		t.Errorf("cache pending samples = %d, want 1", n)
 	}
 	if m.allow.Load() {
 		t.Error("gated probe must not touch the gate state")
@@ -604,8 +610,13 @@ func TestShardRunDropsQueuedWhileGated(t *testing.T) {
 		t.Fatalf("NewClockMonitor: %v", err)
 	}
 	t.Cleanup(m.cancel)
-	m.allow.Store(false)
 	sh := newShard(0, cfg, client, m, dm, testLogger())
+
+	// Load the cache while the gate is open, then close it: the worker's
+	// next gated tick must discard the pending generation.
+	m.allow.Store(true)
+	sh.tryAddBatch([]parser.Series{seriesOf("m", parser.Sample{Value: 1, Timestamp: 1})})
+	m.allow.Store(false)
 
 	var wg sync.WaitGroup
 	wg.Add(1)
@@ -615,12 +626,9 @@ func TestShardRunDropsQueuedWhileGated(t *testing.T) {
 		wg.Wait()
 	}()
 
-	sh.queue <- seriesOf("m", parser.Sample{Value: 1, Timestamp: 1})
-	sh.pending.Add(1)
-
 	waitFor(t, 2*time.Second, func() bool {
 		return testutil.ToFloat64(metrics.DroppedSamples.WithLabelValues("d", "clock_skew")) >= 1
-	}, "worker must discard a queued series while gated")
+	}, "worker must discard the cached generation while gated")
 
 	if got := testutil.ToFloat64(metrics.DroppedSamples.WithLabelValues("d", "clock_skew")); got != 1 {
 		t.Errorf("dropped_samples{clock_skew} = %v, want exactly 1", got)
@@ -637,7 +645,7 @@ func TestClockDisabledAllowsUnconditionally(t *testing.T) {
 		t.Fatalf("New: %v", err)
 	}
 	sample := seriesOf("m", parser.Sample{Value: 1, Timestamp: time.Now().UnixMilli()})
-	if !s.Add(context.Background(), sample) {
+	if !s.Add(context.Background(), []parser.Series{sample}) {
 		t.Fatal("Add must succeed with the clock check disabled")
 	}
 	flushCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)

@@ -17,19 +17,16 @@ import (
 )
 
 // fakeEgress records the fanout's calls in order so tests can assert the
-// two-phase discipline: phase-one TryAdd for every destination, phase-two
-// Add for congested ones only.
+// single-phase discipline: one TryAddBatch per destination, no waiting.
 type fakeEgress struct {
 	mu       sync.Mutex
 	seq      []string
-	tryRets  [][2]bool // accepted, congested per TryAdd call
-	addRet   bool
-	addDeads []time.Time // deadlines of the ctx passed to Add
+	tryRets  [][2]bool // accepted, congested per TryAddBatch call
+	batches  [][]parser.Series
 	closeCnt int
-	addDelay time.Duration // optional: how long Add blocks
 }
 
-func (f *fakeEgress) TryAdd(series parser.Series) (bool, bool) {
+func (f *fakeEgress) TryAddBatch(series []parser.Series) (bool, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	ret := [2]bool{true, false}
@@ -38,25 +35,8 @@ func (f *fakeEgress) TryAdd(series parser.Series) (bool, bool) {
 		f.tryRets = f.tryRets[1:]
 	}
 	f.seq = append(f.seq, "try")
+	f.batches = append(f.batches, series)
 	return ret[0], ret[1]
-}
-
-func (f *fakeEgress) Add(ctx context.Context, series parser.Series) bool {
-	if d, ok := ctx.Deadline(); ok {
-		f.mu.Lock()
-		f.addDeads = append(f.addDeads, d)
-		f.mu.Unlock()
-	}
-	if f.addDelay > 0 {
-		select {
-		case <-time.After(f.addDelay):
-		case <-ctx.Done():
-		}
-	}
-	f.mu.Lock()
-	f.seq = append(f.seq, "add")
-	defer f.mu.Unlock()
-	return f.addRet
 }
 
 func (f *fakeEgress) Close(flushCtx context.Context) {
@@ -77,94 +57,33 @@ func (f *fakeEgress) closes() int {
 	return f.closeCnt
 }
 
-func fakeDest(e *fakeEgress, maxWait time.Duration) *destState {
-	return &destState{egress: e, maxWait: maxWait}
+func fakeDest(e *fakeEgress) *destState {
+	return &destState{egress: e}
 }
 
-func TestFanoutPhasesAndLogicalAnd(t *testing.T) {
-	// fast: accepts in phase one. dead: non-congested failure (breaker or
-	// clock gate) — must not reach phase two. slow: congested, phase-two
-	// Add times out. Result is the logical AND.
+func TestFanoutLogicalAnd(t *testing.T) {
+	// fast: accepts. dead: gate refusal (breaker or clock gate). The
+	// result is the logical AND; every destination sees exactly one
+	// non-blocking TryAddBatch.
 	fast := &fakeEgress{}
 	dead := &fakeEgress{tryRets: [][2]bool{{false, false}}}
-	slow := &fakeEgress{tryRets: [][2]bool{{false, true}}, addRet: false}
-	f := &Fanout{dests: []*destState{fakeDest(fast, time.Second), fakeDest(dead, time.Second), fakeDest(slow, 50*time.Millisecond)}}
+	f := &Fanout{dests: []*destState{fakeDest(fast), fakeDest(dead)}}
 
-	if f.Add(context.Background(), seriesOf("m", parser.Sample{Value: 1, Timestamp: 1})) {
-		t.Fatal("Add must return the logical AND: one dead and one timed-out destination")
+	if f.Add(context.Background(), []parser.Series{seriesOf("m", parser.Sample{Value: 1, Timestamp: 1})}) {
+		t.Fatal("Add must return the logical AND: one dead destination")
 	}
-	// Every destination sees phase one; only the congested one sees Add.
 	if s := fast.sequence(); len(s) != 1 || s[0] != "try" {
 		t.Errorf("healthy dest sequence = %v, want exactly one try", s)
 	}
 	if s := dead.sequence(); len(s) != 1 || s[0] != "try" {
-		t.Errorf("non-congested failure must not enter phase two, sequence = %v", s)
-	}
-	if s := slow.sequence(); len(s) != 2 || s[0] != "try" || s[1] != "add" {
-		t.Errorf("congested dest sequence = %v, want try then add", s)
-	}
-}
-
-func TestFanoutHealthyDestinationZeroDelay(t *testing.T) {
-	// A congested destination blocks for 150ms in phase two. The healthy
-	// destination's phase-one enqueue must happen before that wait starts
-	// (zero-delay guarantee: fast receivers are never slowed by slow ones).
-	congested := &fakeEgress{tryRets: [][2]bool{{false, true}}, addRet: true, addDelay: 150 * time.Millisecond}
-	healthy := &fakeEgress{}
-	f := &Fanout{dests: []*destState{fakeDest(congested, time.Second), fakeDest(healthy, time.Second)}}
-
-	done := make(chan struct{})
-	go func() {
-		f.Add(context.Background(), seriesOf("m", parser.Sample{Value: 1, Timestamp: 1}))
-		close(done)
-	}()
-	<-done
-
-	h := healthy.sequence()
-	c := congested.sequence()
-	if len(h) != 1 || h[0] != "try" {
-		t.Fatalf("healthy sequence = %v, want a single try (enqueue)", h)
-	}
-	if len(c) != 2 || c[0] != "try" || c[1] != "add" {
-		t.Fatalf("congested sequence = %v, want try then add", c)
-	}
-}
-
-func TestFanoutBoundedWaitDeadline(t *testing.T) {
-	// The phase-two wait gets its own max_wait budget, capped by the
-	// parent context deadline when that is earlier.
-	congested := &fakeEgress{tryRets: [][2]bool{{false, true}}, addRet: true}
-	f := &Fanout{dests: []*destState{fakeDest(congested, 50*time.Millisecond)}}
-
-	start := time.Now()
-	f.Add(context.Background(), seriesOf("m", parser.Sample{Value: 1, Timestamp: 1}))
-	if len(congested.addDeads) != 1 {
-		t.Fatalf("Add calls recorded = %d, want 1", len(congested.addDeads))
-	}
-	d := congested.addDeads[0]
-	if lead := d.Sub(start); lead > 60*time.Millisecond || lead <= 0 {
-		t.Errorf("derived deadline = %v ahead of start, want ~50ms", lead)
-	}
-
-	// Parent deadline earlier than max_wait: the derived ctx must not
-	// outlive the parent.
-	congested2 := &fakeEgress{tryRets: [][2]bool{{false, true}}, addRet: true}
-	f2 := &Fanout{dests: []*destState{fakeDest(congested2, 5*time.Second)}}
-	pctx, pcancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
-	defer pcancel()
-	f2.Add(pctx, seriesOf("m", parser.Sample{Value: 1, Timestamp: 1}))
-	if len(congested2.addDeads) != 1 {
-		t.Fatalf("Add calls recorded = %d, want 1", len(congested2.addDeads))
-	}
-	if d := congested2.addDeads[0]; d.Sub(time.Now()) > 30*time.Millisecond {
-		t.Errorf("derived deadline %v exceeds the parent ctx budget", d)
+		t.Errorf("dead dest sequence = %v, want exactly one try", s)
 	}
 }
 
 func TestFanoutCloseFansOut(t *testing.T) {
 	a := &fakeEgress{}
 	b := &fakeEgress{}
-	f := &Fanout{dests: []*destState{fakeDest(a, time.Second), fakeDest(b, time.Second)}}
+	f := &Fanout{dests: []*destState{fakeDest(a), fakeDest(b)}}
 	f.Close(context.Background())
 	if a.closes() != 1 || b.closes() != 1 {
 		t.Errorf("close calls = %d/%d, want 1/1", a.closes(), b.closes())
@@ -203,8 +122,7 @@ func TestFanoutReceiverOutageIsolated(t *testing.T) {
 		return rwCfg(url, func(c *config.RemoteWriteConfig) {
 			c.Name = name
 			c.Shards = 1
-			c.Queue.MaxPendingSamples = 8
-			c.Queue.MaxWait = model.Duration(50 * time.Millisecond)
+			c.Queue.MaxSeries = 8
 			c.Batch.Samples = 1 << 30
 			c.Batch.Bytes = 1 << 30
 			c.Batch.FlushInterval = model.Duration(10 * time.Millisecond)
@@ -235,7 +153,7 @@ func TestFanoutReceiverOutageIsolated(t *testing.T) {
 		if i > 200 {
 			t.Fatal("destination A's breaker never opened")
 		}
-		fan.Add(context.Background(), seriesOf("warmup", parser.Sample{Value: float64(i), Timestamp: int64(i)}))
+		fan.Add(context.Background(), []parser.Series{seriesOf("warmup", parser.Sample{Value: float64(i), Timestamp: int64(i)})})
 		if testutil.ToFloat64(metricsA.BreakerOpen.WithLabelValues("a", "0")) == 1 {
 			break
 		}
@@ -245,7 +163,7 @@ func TestFanoutReceiverOutageIsolated(t *testing.T) {
 	// A is down, B is healthy: every series must land at B even though
 	// Fanout.Add now reports the outage.
 	for i := 0; i < 5; i++ {
-		if fan.Add(context.Background(), seriesOf("ha_metric", parser.Sample{Value: 100 + float64(i), Timestamp: int64(i)})) {
+		if fan.Add(context.Background(), []parser.Series{seriesOf("ha_metric", parser.Sample{Value: 100 + float64(i), Timestamp: int64(i)})}) {
 			t.Fatalf("Add %d: destination A is down, the logical AND must be false", i)
 		}
 	}
@@ -261,5 +179,96 @@ func TestFanoutReceiverOutageIsolated(t *testing.T) {
 	}
 	if n := testutil.ToFloat64(metricsA.DroppedSamples.WithLabelValues("a", "breaker_open")); n < 1 {
 		t.Errorf("breaker_open drops at A = %v, want >= 1", n)
+	}
+}
+
+func TestSlowDestinationDoesNotBlockFanout(t *testing.T) {
+	// A slow receiver never slows the fanout: Add returns without waiting
+	// (the merge is non-blocking), and a healthy destination delivers on
+	// its own tick while the slow one is still inside its first send.
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(500 * time.Millisecond)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer slow.Close()
+	cs := &captureServer{}
+	ok := httptest.NewServer(http.HandlerFunc(cs.handler))
+	defer ok.Close()
+
+	cfg := func(url, name string) *config.RemoteWriteConfig {
+		return rwCfg(url, func(c *config.RemoteWriteConfig) {
+			c.Name = name
+			c.Shards = 1
+			c.Retry.Attempts = 1
+			c.Batch.FlushInterval = model.Duration(50 * time.Millisecond)
+			c.Batch.FlushJitter = 0
+		})
+	}
+	metricsA, metricsB := newTestMetrics(), newTestMetrics()
+	sA, err := New(cfg(slow.URL, "a"), nil, metricsA, testLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sB, err := New(cfg(ok.URL, "b"), nil, metricsB, testLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	fan := NewFanout([]*Sender{sA, sB})
+	defer fan.Close(context.Background())
+
+	start := time.Now()
+	if !fan.Add(context.Background(), []parser.Series{seriesOf("m", parser.Sample{Value: 1, Timestamp: 1})}) {
+		t.Fatal("Add must be accepted (the merge never blocks)")
+	}
+	if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
+		t.Fatalf("Add took %v; the slow destination must not block the fanout", elapsed)
+	}
+
+	waitFor(t, 2*time.Second, func() bool {
+		return countDelivered(cs)[1] == 1
+	}, "the healthy destination must deliver while the slow one is still sending")
+}
+
+func TestGenerationOverwriteDropsStale(t *testing.T) {
+	// The destination-local generation cache keeps only the latest scrape
+	// round: a newer generation arriving before the flush tick overwrites
+	// the unsent older one (superseded), and the receiver sees only the
+	// latest sample.
+	cs := &captureServer{}
+	srv := httptest.NewServer(http.HandlerFunc(cs.handler))
+	defer srv.Close()
+
+	cfg := rwCfg(srv.URL, func(c *config.RemoteWriteConfig) {
+		c.Shards = 1
+		c.Batch.FlushInterval = model.Duration(100 * time.Millisecond)
+		c.Batch.FlushJitter = 0
+	})
+	m := newTestMetrics()
+	s, err := New(cfg, nil, m, testLogger())
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	defer s.Close(ctx)
+
+	// Three scrape rounds of the same series arrive within one flush tick.
+	for gen := int64(1); gen <= 3; gen++ {
+		sr := stamped("m", gen*1000, smpl(float64(gen), gen))
+		if !s.Add(context.Background(), []parser.Series{sr}) {
+			t.Fatalf("Add generation %d must be accepted (non-blocking merge)", gen)
+		}
+	}
+
+	waitFor(t, 3*time.Second, func() bool {
+		return countDelivered(cs)[3] == 1
+	}, "the latest generation must be delivered exactly once")
+
+	// The two overwritten generations were superseded, never delivered.
+	if delivered := countDelivered(cs); delivered[1] != 0 || delivered[2] != 0 {
+		t.Errorf("stale generations delivered: %v", delivered)
+	}
+	if got := testutil.ToFloat64(m.DroppedSamples.WithLabelValues("d", "superseded")); got != 2 {
+		t.Errorf("superseded = %v, want 2 (two overwritten generations)", got)
 	}
 }
