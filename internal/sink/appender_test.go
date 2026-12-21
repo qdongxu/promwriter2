@@ -132,15 +132,9 @@ func newEnv(t *testing.T) *testEnv {
 	reg := prometheus.NewRegistry()
 	metrics := observation.New(reg)
 	cfg := &config.RemoteWriteConfig{
-		URL:    cap.srv.URL,
-		Shards: 1,
-		Queue:  config.QueueConfig{MaxPendingSamples: 10000},
-		Batch: config.BatchConfig{
-			Samples:       1, // flush on every shard Add
-			Bytes:         1 << 30,
-			FlushInterval: model.Duration(5 * time.Second),
-			FlushJitter:   0,
-		},
+		URL:             cap.srv.URL,
+		Shards:          1,
+		Queue:           config.QueueConfig{MaxPendingSamples: 10000},
 		Retry:           config.RetryConfig{Attempts: 1, MinBackoff: model.Duration(time.Millisecond), MaxBackoff: model.Duration(2 * time.Millisecond)},
 		Timeout:         model.Duration(30 * time.Second),
 		FlushOnShutdown: model.Duration(5 * time.Second),
@@ -297,9 +291,6 @@ func TestAppendExternalLabels(t *testing.T) {
 	metrics := observation.New(reg)
 	cfg := &config.RemoteWriteConfig{
 		URL: cap.srv.URL, Shards: 1, Queue: config.QueueConfig{MaxPendingSamples: 100},
-		Batch:   config.BatchConfig{Samples: 1, Bytes: 1 << 30, FlushInterval: model.Duration(5 * time.Second)},
-		Retry:   config.RetryConfig{Attempts: 1},
-		Timeout: model.Duration(30 * time.Second),
 	}
 	s, _ := sender.New(cfg, nil, metrics, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	snk := NewSink(s, lb("env", "prod", "monitor", "pw"), metrics, slog.New(slog.NewTextHandler(io.Discard, nil)))

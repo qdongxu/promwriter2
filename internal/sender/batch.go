@@ -32,12 +32,10 @@ type Batcher struct {
 }
 
 // newBatcher creates a batcher for one shard.
-func newBatcher(samplesThreshold, bytesThreshold int, mdCache *MetadataCache) *Batcher {
+func newBatcher(mdCache *MetadataCache) *Batcher {
 	return &Batcher{
-		entries:          map[uint64][]*seriesEntry{},
-		samplesThreshold: samplesThreshold,
-		bytesThreshold:   bytesThreshold,
-		mdCache:          mdCache,
+		entries: map[uint64][]*seriesEntry{},
+		mdCache: mdCache,
 	}
 }
 

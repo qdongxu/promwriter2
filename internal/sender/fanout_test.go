@@ -280,10 +280,6 @@ func TestFanoutReceiverOutageIsolated(t *testing.T) {
 			c.Name = name
 			c.Shards = 1
 			c.Queue.MaxPendingSamples = 8
-			c.Batch.Samples = 1 << 30
-			c.Batch.Bytes = 1 << 30
-			c.Batch.FlushInterval = model.Duration(10 * time.Millisecond)
-			c.Batch.FlushJitter = 0
 			c.Retry.Attempts = 1
 			c.Retry.MinBackoff = model.Duration(time.Millisecond)
 			c.Retry.MaxBackoff = model.Duration(5 * time.Millisecond)

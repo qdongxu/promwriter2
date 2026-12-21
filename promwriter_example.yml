@@ -198,7 +198,6 @@ remote_write:
     # shards: 1                 # 并发推送 worker 数（同时在途请求上限）。
     #                            # 默认 1 面向少量目标（node_exporter 量级）；
     #                            # 集群级目标（kubernetes/cAdvisor）或高延迟
-    #                            # 接收端配 4。排水吞吐 ≈ shards × batch.samples
     #                            # ÷ 单请求延迟。
     # queue:
     #   max_pending_samples: 10000
@@ -213,7 +212,6 @@ remote_write:
     #                            # 需按下方 k8s 画像整体调高。
     #                            # 字段仍被解析，配置它会产生启动告警。
     #                            # 多目的地时内存上界 = Σ 各条目分项之和
-    # batch:
     #   samples: 2000           # 每请求样本数阈值
     #   bytes: 4194304          # 每请求未压缩字节阈值（4MiB）
     #   flush_interval: 5s      # 非空批次最长等待
@@ -227,14 +225,12 @@ remote_write:
     #                            # （停机窗口取各目的地条目的最大值）
     #
     # ---- k8s 画像（抓取集群级目标、单轮数万样本时整体替换调优段）----
-    # batch.samples 只影响突发切批粒度：低速率时 flush_interval 恒先触发，
     # 提高它不改变低量节点的行为；调大 bytes 是为避免肥标签在 ~7k 样本处
     # 提前触发字节阈值。三件套需与分片/队列预算一起调，保证突发期间
     # 总缓冲（shards × max_pending_samples）≥ 单轮抓取量：
     #   shards: 4
     #   queue:
     #     max_pending_samples: 50000
-    #   batch:
     #     samples: 10000
     #     bytes: 8388608        # 8MiB（对齐 vmagent 每块上限）
 

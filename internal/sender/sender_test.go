@@ -61,12 +61,6 @@ func rwCfg(url string, mutate func(*config.RemoteWriteConfig)) *config.RemoteWri
 		Timeout: model.Duration(30 * time.Second),
 		Shards:  4,
 		Queue:   config.QueueConfig{MaxPendingSamples: 10000},
-		Batch: config.BatchConfig{
-			Samples:       2000,
-			Bytes:         4 << 20,
-			FlushInterval: model.Duration(5 * time.Second),
-			FlushJitter:   model.Duration(1 * time.Second),
-		},
 		Retry: config.RetryConfig{
 			Attempts:      3,
 			MinBackoff:    model.Duration(30 * time.Millisecond),
@@ -125,7 +119,7 @@ func labelsetFromRefs(refs []uint32, symbols []string) (labels.Labels, error) {
 // ---- Batcher (pure) ----
 
 func TestBatcherBuildSymbolInvariants(t *testing.T) {
-	b := newBatcher(100, 1<<20, newMetadataCache())
+	b := newBatcher(newMetadataCache())
 	b.Add(seriesOf("m_a", parser.Sample{Value: 1, Timestamp: 200}, parser.Sample{Value: 2, Timestamp: 100}))
 	b.Add(seriesOf("m_b", parser.Sample{Value: 3, Timestamp: 50}))
 	b.Add(parser.Series{
@@ -220,7 +214,7 @@ func TestBatcherBuildSymbolInvariants(t *testing.T) {
 }
 
 func TestBatcherMergesSameSeries(t *testing.T) {
-	b := newBatcher(100, 1<<20, newMetadataCache())
+	b := newBatcher(newMetadataCache())
 	lset := lb("__name__", "m_a", "l", "v")
 	b.Add(parser.Series{Labels: lset, Samples: []parser.Sample{{Value: 1, Timestamp: 1}}})
 	b.Add(parser.Series{Labels: lset, Samples: []parser.Sample{{Value: 2, Timestamp: 2}}})
@@ -243,7 +237,7 @@ func TestBatcherMergesSameSeries(t *testing.T) {
 func TestBatcherMetadataOnlyOnChange(t *testing.T) {
 	md := &parser.Metadata{Type: model.MetricTypeGauge, Help: "h"}
 	lset := lb("__name__", "m_a")
-	b := newBatcher(100, 1<<20, newMetadataCache())
+	b := newBatcher(newMetadataCache())
 	b.Add(parser.Series{Labels: lset, Samples: []parser.Sample{{Value: 1, Timestamp: 1}}, Metadata: md})
 	body1, _, err := b.Build()
 	if err != nil {
@@ -285,10 +279,7 @@ func TestBatcherMetadataOnlyOnChange(t *testing.T) {
 }
 
 func TestBatcherEmpty(t *testing.T) {
-	b := newBatcher(10, 100, newMetadataCache())
-	if !b.Empty() {
-		t.Fatal("fresh batcher must be empty")
-	}
+	b := newBatcher(newMetadataCache())
 	body, stats, err := b.Build()
 	if err != nil || body != nil || stats.Series != 0 {
 		t.Errorf("empty Build = %v/%v/%v, want nil/zero/nil", body, stats, err)
@@ -350,8 +341,6 @@ func TestSenderReservedHeadersAndDelivery(t *testing.T) {
 	defer srv.Close()
 
 	cfg := rwCfg(srv.URL, func(c *config.RemoteWriteConfig) {
-		c.Batch.FlushInterval = model.Duration(50 * time.Millisecond)
-		c.Batch.FlushJitter = 0
 		c.Shards = 1
 	})
 	s, err := New(cfg, nil, newTestMetrics(), testLogger())
@@ -576,10 +565,6 @@ func TestSenderBreakerDropsAndRecovers(t *testing.T) {
 	cfg := rwCfg(srv.URL, func(c *config.RemoteWriteConfig) {
 		c.Shards = 1
 		c.Queue.MaxPendingSamples = 8
-		c.Batch.Samples = 1 << 30 // no threshold flush
-		c.Batch.Bytes = 1 << 30
-		c.Batch.FlushInterval = model.Duration(10 * time.Millisecond)
-		c.Batch.FlushJitter = 0
 		c.Retry.Attempts = 1 // fail fast
 		c.Retry.MinBackoff = model.Duration(time.Millisecond)
 		c.Retry.MaxBackoff = model.Duration(5 * time.Millisecond)

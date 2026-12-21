@@ -87,7 +87,7 @@ func (f *Fanout) Add(ctx context.Context, series parser.Series) bool {
 }
 ```
 
-每个目的地为独立的 `sender.Sender` 实例：独立分片队列（按 label hash 路由，保持每系列顺序；容量为 `queue.max_pending_samples` 的两倍——非阻塞出口下队列是唯一吸收层，双倍预算给慢排水目的地头部空间）、独立熔断器、独立 `Client`（认证独立解析）、独立 `Batcher`。时钟门控为全局单例：全部 `Sender` 读取同一 `ClockMonitor` 的门控状态（第 7 节）。sink 代码不变（仍持有单一 `Egress` 字段）；`buildPipeline` 构造 `Fanout` 并注入 sink。
+每个目的地为独立的 `sender.Sender` 实例：独立分片队列（按 label hash 路由，保持每系列顺序；容量为 `queue.max_pending_samples` 的两倍——非阻塞出口下队列是唯一吸收层，双倍预算给慢排水目的地头部空间）、独立熔断器、独立 `Client`（认证独立解析）。时钟门控为全局单例：全部 `Sender` 读取同一 `ClockMonitor` 的门控状态（第 7 节）。sink 代码不变（仍持有单一 `Egress` 字段）；`buildPipeline` 构造 `Fanout` 并注入 sink。
 
 语义保证（v1.5.0 定稿）：入队对每个目的地一次非阻塞尝试——健康目的地瞬时接纳；双倍队列预算尽的目的地立刻丢弃本条并计 `queue_full{destination}`，不影响其余目的地，也不占用任何等待时间。任何形式的入队等待（v1.4.1 两阶段有界等待与其后的并发等待版）均被 3M 停顿实测否定：等待发生在共享的抓取 flush 路径内，慢目的地的等待拖慢流式解析、拉长整轮，快目的地同样受损（快者每轮送达仅约 2%，见 §11 实施记录）。`queue.max_wait` 已移除（含该键的旧配置将加载失败，需删除该行）；扇出对每个 series 顺序执行，目的地内的系列顺序保持（RW2 要求）。
 
@@ -122,7 +122,6 @@ func (f *Fanout) Add(ctx context.Context, series parser.Series) bool {
     │               │               │
  ⑤ shard 路由     （⑤–⑨ 与 A      （⑤–⑨ 与 A
  ⑥ 分片队列        完全相同、        完全相同、
- ⑦ Batcher        零共享）          零共享）
  ⑧ 发送前检查
  ⑨ Client
     │               │               │
@@ -140,7 +139,6 @@ func (f *Fanout) Add(ctx context.Context, series parser.Series) bool {
 | ④ Fanout | sink 的 Egress 边界 | 调用方（抓取 flush）goroutine | 水位带扇出：阶段一每目的地一次 TryAdd（1× 线，非阻塞）；有宿主被拒者慢线（2×）重试一次 | 慢线尽显式弃置该目的地本条 queue_full；无宿主背压（轮预算界定） |
 | ⑤ shard 路由 | 目的地 sender | 每 shard 一个 goroutine | Labels.Hash() % Shards 定向入队，同 label 恒入同分片（保序） | 无 |
 | ⑥ 分片队列 | 目的地 sender | 有界 chan（每分片一个，预建 2×max_pending_samples 槽位） | 唯一吸收层：正常准入线 1×max_pending，慢模式（别处有宿主）放开至 2×，吸收慢排水突发 | 正常线满 → ④ 转慢线/背压 |
-| ⑦ Batcher | 目的地 sender | shard goroutine | 按样本数/字节数/tick 攒批，snappy+RW2 编码 | 无 |
 | ⑧ 发送前检查 | 目的地 sender | shard goroutine | 读熔断器状态与全局时钟门控（原子读，无阻塞） | 熔断开丢 breaker_open；门控关丢 clock_skew |
 | ⑨ Client | 目的地 sender | shard goroutine 同步调用 | 认证（四选一）、重试退避、HTTP 发送 | 连续 2 次发送失败 → 熔断开；重试耗尽丢 retries_exhausted |
 
@@ -242,7 +240,7 @@ remote_write:
 | --- | --- | --- | --- |
 | `name` | 每条目 | `rw-<序号>` | 目的地标识，用于指标 `destination` 标签、日志与告警 |
 | `queue.max_pending_samples` | 每条目 | 10000/分片 | 每分片正常准入线（1×）；被拒且别处已有宿主时放开至慢线 2×（chan 预建 2× 槽位，容量 2×10000=2 万样本）；快目的地永远只用 1× |
-| `shards` | 每条目 | 1 | 每目的地分片队列数（series 按标签哈希固定路由）；单分片同一时刻仅一个在途请求，排水吞吐 ≈ shards × batch.samples ÷ 单请求延迟；集群级目标（kubernetes/cAdvisor）或高延迟接收端配 4 |
+| `shards` | 每条目 | 1 | 每目的地分片队列数（series 按标签哈希固定路由）；单分片同一时刻仅一个在途请求，排水吞吐 ≈ 排空时队列内容 ÷ 单请求延迟；集群级目标（kubernetes/cAdvisor）或高延迟接收端配 4 |
 | `clock_check.*` | 顶层 | 同现值 | 全局时钟检查（enabled/threshold/interval/labels/relabel），语义见第 7 节 |
 | 其余字段 | 每条目 | 与现单目的地配置一致 | 每条目独立生效，语义与现状相同 |
 
@@ -360,7 +358,7 @@ v1.5.0 定稿水位带：等待仅存在于无宿主背压路径且由轮预算�
 
 ```
 内存上界 ≈ 解析窗口 + Σᵢ (分片数ᵢ × 2 × queue.max_pending_samplesᵢ × 单样本内存
-         + 分片数ᵢ × (batch.samplesᵢ 或 batch.bytesᵢ 对应的批缓冲) + 在途批ᵢ)
+         + 在途批ᵢ)
 ```
 
 默认配置（每目的地 1 分片）下，chan 预建 2×max_pending=2 万槽位（~100B/槽）构成与负载无关的约 2MB 常驻地板；准入按水位带执行：正常线 1 万、慢模式至多 2 万，快目的地永远只用 1×，样本在途部分另按 ~200B/样本计。内存与排水速度、基数均无关（staleness 线性项已随 v1.5.0 移除）。
