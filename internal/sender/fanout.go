@@ -29,8 +29,9 @@ type destState struct {
 }
 
 // Fanout 将 sink 的单一出口扇出到 N 个对称目的地：先对全部目的地
-// TryAdd 非阻塞入队，再仅对拥塞目的地以 queue.max_wait 有界等待 Add；
-// 返回各目的地结果的逻辑与，丢弃计数一律收敛在目的地侧。
+// TryAdd 非阻塞入队，再仅对拥塞目的地并发以 queue.max_wait 有界等待
+// Add（总时长不超过单个上限，见 addConcurrent）；返回各目的地结果的
+// 逻辑与，丢弃计数一律收敛在目的地侧。
 type Fanout struct {
 	dests []*destState
 }
@@ -48,8 +49,8 @@ func NewFanout(senders []*Sender) *Fanout {
 	return &Fanout{dests: dests}
 }
 
-// Add 两阶段扇出单个 series（见类型注释）；阶段二的等待耗时记入
-// promwriter_egress_wait_seconds。
+// Add 两阶段扇出单个 series（见类型注释）；阶段二各目的地的等待并行，
+// 耗时分别记入 promwriter_egress_wait_seconds。
 func (f *Fanout) Add(ctx context.Context, series parser.Series) bool {
 	ok := true
 	var congested []*destState
@@ -60,20 +61,16 @@ func (f *Fanout) Add(ctx context.Context, series parser.Series) bool {
 			continue
 		}
 		if c {
+			// 拥塞：留待阶段二决定该目的地的最终结果。
 			congested = append(congested, d)
+			continue
 		}
 		// 非拥塞失败已在目的地侧计数（breaker_open / clock_skew）。
 		ok = false
 	}
-	// 阶段二（有界等待）：仅拥塞目的地，单次等待上限为 queue.max_wait。
-	for _, d := range congested {
-		wctx, cancel := context.WithTimeout(ctx, d.maxWait)
-		start := time.Now()
-		if !d.egress.Add(wctx, series) {
-			ok = false
-		}
-		d.dm.ObserveEgressWait(time.Since(start).Seconds())
-		cancel()
+	// 阶段二（有界等待）：拥塞目的地并发等待，总时长 ≤ 单个 max_wait。
+	if !f.addConcurrent(ctx, series, congested) {
+		ok = false
 	}
 	return ok
 }
