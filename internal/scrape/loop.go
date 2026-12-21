@@ -2,10 +2,7 @@ package scrape
 
 import (
 	"context"
-	"sync/atomic"
 	"time"
-
-	"github.com/prometheus/prometheus/model/labels"
 
 	"promwriter/internal/discovery"
 	"promwriter/internal/sink"
@@ -19,22 +16,17 @@ type Loop struct {
 	target *discovery.Target
 	offset time.Duration
 
-	tracker *sink.SeriesTracker
-
 	stopCh chan struct{}
 	doneCh chan struct{}
-
-	staleOnStop atomic.Bool
 }
 
 func newLoop(pool *Pool, target *discovery.Target) *Loop {
 	return &Loop{
-		pool:    pool,
-		target:  target,
-		offset:  pool.offsetFor(target),
-		tracker: sink.NewSeriesTracker(),
-		stopCh:  make(chan struct{}),
-		doneCh:  make(chan struct{}),
+		pool:   pool,
+		target: target,
+		offset: pool.offsetFor(target),
+		stopCh: make(chan struct{}),
+		doneCh: make(chan struct{}),
 	}
 }
 
@@ -46,7 +38,6 @@ func (l *Loop) run() {
 
 	// Jittered start offset within the first interval.
 	if !l.wait(l.offset) {
-		l.finish()
 		return
 	}
 
@@ -61,7 +52,6 @@ func (l *Loop) run() {
 			wait = 0
 		}
 		if !l.wait(wait) {
-			l.finish()
 			return
 		}
 	}
@@ -94,13 +84,12 @@ func (l *Loop) scrapeOnce(start time.Time) {
 	defer cancel()
 
 	app := l.pool.sink.NewAppender(ctx, sink.AppenderParams{
-		Target:                   l.target.SampleLabels,
-		TargetFP:                 l.target.Labels.Hash(),
-		JobName:                  l.target.JobName,
-		HonorLabels:              l.pool.honorLabels,
-		HonorTimestamps:          l.pool.honorTimestamps,
-		TrackTimestampsStaleness: l.pool.trackTimestampsStaleness,
-		ScrapeStartTS:            startTS,
+		Target:          l.target.SampleLabels,
+		TargetFP:        l.target.Labels.Hash(),
+		JobName:         l.target.JobName,
+		HonorLabels:     l.pool.honorLabels,
+		HonorTimestamps: l.pool.honorTimestamps,
+		ScrapeStartTS:   startTS,
 		Limits: sink.Limits{
 			SampleLimit:           l.pool.sampleLimit,
 			LabelLimit:            l.pool.labelLimit,
@@ -109,7 +98,6 @@ func (l *Loop) scrapeOnce(start time.Time) {
 		},
 		MetricRelabel: l.pool.metricRelabel,
 		RelabelCache:  l.pool.relabelCache,
-		Tracker:       l.tracker,
 	})
 
 	err := l.pool.fetcher.Scrape(ctx, l.target, startTS, app)
@@ -128,30 +116,12 @@ func (l *Loop) scrapeOnce(start time.Time) {
 	}
 }
 
-// stop signals the loop to end; emitStaleness marks the last successful
-// scrape's series stale (target removal/reload) or not (shutdown).
-func (l *Loop) stop(emitStaleness bool) {
-	if emitStaleness {
-		l.staleOnStop.Store(true)
-	}
+// stop signals the loop to end. It is idempotent.
+func (l *Loop) stop() {
 	select {
 	case <-l.stopCh: // already stopped
 	default:
 		close(l.stopCh)
-	}
-}
-
-// finish runs the stop path in the loop goroutine. Staleness markers use a
-// context that ignores pool cancellation (Stop cancels the pool ctx before
-// the loops finish) but is bounded to 15s.
-func (l *Loop) finish() {
-	if l.staleOnStop.Load() {
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(l.pool.ctx), 15*time.Second)
-		defer cancel()
-		now := time.Now().UnixMilli()
-		l.tracker.Range(func(lset labels.Labels) {
-			l.pool.sink.Emit(ctx, lset, sink.StaleNaN, now)
-		})
 	}
 }
 

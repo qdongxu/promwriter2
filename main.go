@@ -99,7 +99,7 @@ type pipeline struct {
 	cancel    context.CancelFunc
 }
 
-func (r *pipeline) stop(flushCtx context.Context, logger *slog.Logger, emitStaleness bool) {
+func (r *pipeline) stop(flushCtx context.Context, logger *slog.Logger) {
 	r.mu.Lock()
 	pools := r.pools
 	r.pools = map[string]*scrape.Pool{}
@@ -110,7 +110,7 @@ func (r *pipeline) stop(flushCtx context.Context, logger *slog.Logger, emitStale
 
 	// 停止顺序：抓取循环 → sender（flush 窗口冲刷）→ 时钟探测。
 	for _, p := range pools {
-		p.Stop(emitStaleness)
+		p.Stop()
 	}
 	r.sender.Close(flushCtx)
 	if r.clockMon != nil {
@@ -219,7 +219,7 @@ func run(configFile, httpListen string, logger *slog.Logger) error {
 				flushWindow = gracefulFlushDefault
 			}
 			flushCtx, flushCancel := context.WithTimeout(context.Background(), flushWindow)
-			rt.stop(flushCtx, logger, false) // 停机：不发 staleness
+			rt.stop(flushCtx, logger)
 			flushCancel()
 
 			shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -236,7 +236,7 @@ func run(configFile, httpListen string, logger *slog.Logger) error {
 
 // reload 实现热加载，语义与 Prometheus 对齐：
 //  1. 先完整校验新配置——失败则旧管线原样继续运行；
-//  2. 通过后停旧管线（发 staleness、flush 窗口冲刷）；
+//  2. 通过后停旧管线（flush 窗口冲刷）；
 //  3. 构建新管线——若构建失败，尝试按旧配置重建；旧配置也起不来才视为致命
 //     （返回 errReloadFatal，进程退出）。
 func reload(rt **pipeline, dm *discovery.Manager, configFile, httpListen string, parent context.Context, metrics *observation.Metrics, logger *slog.Logger, clockSrc *atomic.Pointer[sender.ClockMonitor]) error {
@@ -255,7 +255,7 @@ func reload(rt **pipeline, dm *discovery.Manager, configFile, httpListen string,
 	old := *rt
 	flushCtx, flushCancel := context.WithTimeout(context.Background(), gracefulFlushDefault)
 	defer flushCancel()
-	old.stop(flushCtx, logger, true) // reload：目标全部按消失处理，发 staleness
+	old.stop(flushCtx, logger)
 
 	newRt, err := buildPipeline(newCfg, dm, parent, metrics, logger, clockSrc)
 	if err != nil {

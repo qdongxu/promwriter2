@@ -31,9 +31,8 @@ type Pool struct {
 	relabelCache  *relabel.Cache
 	metricRelabel *promrelabel.ParsedConfigs
 
-	honorLabels              bool
-	honorTimestamps          bool
-	trackTimestampsStaleness bool
+	honorLabels     bool
+	honorTimestamps bool
 
 	sampleLimit           int
 	labelLimit            int
@@ -70,9 +69,8 @@ func NewPool(parent context.Context, sc *config.ScrapeConfig, sk *sink.Sink, met
 		relabelCache:  relabel.NewCache(10000),
 		metricRelabel: sc.ParsedMetricRelabelConfigs,
 
-		honorLabels:              sc.HonorLabels,
-		honorTimestamps:          sc.HonorTimestamps,
-		trackTimestampsStaleness: sc.TrackTimestampsStaleness,
+		honorLabels:     sc.HonorLabels,
+		honorTimestamps: sc.HonorTimestamps,
 
 		sampleLimit:           int(sc.SampleLimit),
 		labelLimit:            int(sc.LabelLimit),
@@ -87,7 +85,7 @@ func NewPool(parent context.Context, sc *config.ScrapeConfig, sk *sink.Sink, met
 }
 
 // Sync reconciles the pool's loops with the resolved target set: new targets
-// start loops, removed targets stop theirs with staleness marking.
+// start loops, removed targets stop theirs.
 func (p *Pool) Sync(targets []*discovery.Target) {
 	p.mu.Lock()
 
@@ -96,12 +94,11 @@ func (p *Pool) Sync(targets []*discovery.Target) {
 		current[t.Labels.Hash()] = t
 	}
 
-	// Stop loops whose targets disappeared (asynchronous: staleness marks
-	// flow through the loop goroutine).
+	// Stop loops whose targets disappeared.
 	for fp, l := range p.loops {
 		if _, ok := current[fp]; !ok {
 			delete(p.loops, fp)
-			l.stop(true)
+			l.stop()
 		}
 	}
 
@@ -122,10 +119,9 @@ func (p *Pool) Sync(targets []*discovery.Target) {
 		"job", p.jobName, "targets", len(targets))
 }
 
-// Stop terminates all loops of the job. emitStaleness controls whether the
-// last scrape's series are marked stale. Cancelling the pool ctx aborts
+// Stop terminates all loops of the job. Cancelling the pool ctx aborts
 // in-flight scrapes (partial data rolls back); the loops then drain.
-func (p *Pool) Stop(emitStaleness bool) {
+func (p *Pool) Stop() {
 	p.mu.Lock()
 	loops := make([]*Loop, 0, len(p.loops))
 	for fp, l := range p.loops {
@@ -137,7 +133,7 @@ func (p *Pool) Stop(emitStaleness bool) {
 	p.cancel() // abort in-flight fetches
 
 	for _, l := range loops {
-		l.stop(emitStaleness)
+		l.stop()
 	}
 	p.wg.Wait()
 }
