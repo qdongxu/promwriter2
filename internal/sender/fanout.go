@@ -5,35 +5,53 @@ import (
 	"sync"
 	"time"
 
-	"promwriter/internal/observation"
 	"promwriter/internal/parser"
 )
 
-// destEgress 是扇出目的地的能力集：非阻塞尝试 + 有界阻塞等待 + 停机。
+// destEgress 是扇出目的地的能力集：两级非阻塞准入、水位探测、
+// 显式弃置与停机。
 type destEgress interface {
-	// TryAdd 非阻塞尝试入队。accepted=false 且 congested=true 表示
-	// 队列满但远端健康（可等待重试）；accepted=false 且 congested=false
-	// 表示熔断打开或时钟门控关闭（已在目的地侧计数丢弃，不可重试）。
-	TryAdd(series parser.Series) (accepted, congested bool)
-	// Add 阻塞入队（fanout 提供受控 ctx：无宿主时随父 ctx，首个接纳后
-	// 受 queue.max_wait 封顶；ctx 取消即放弃本目的地并计 queue_full）。
-	Add(ctx context.Context, series parser.Series) bool
+	// TryAdd 以正常预算（1× max_pending）非阻塞入队。
+	// (false, true) = 门控拒收（熔断打开或时钟门控关闭），丢弃已
+	// 在目的地侧计数，是终局；fanout 不再重试也不重复计数。
+	// (false, false) = 正常预算满，未计数，由调用方决定慢线重试、
+	// 背压等待或显式弃置（Drop 才计数）。
+	TryAdd(series parser.Series) (accepted, gateClosed bool)
+	// TryAddSlow 以慢模式预算（2× max_pending）非阻塞入队，仅当
+	// 别处已有宿主时到达：慢目的地获得双倍头部空间。
+	TryAddSlow(series parser.Series) (accepted, gateClosed bool)
+	// HasRoom 探测正常预算线是否有余位（含门控开合），永不计数，
+	// 供背压轮询判定“任一目的地腾位”。
+	HasRoom() bool
+	// Drop 显式弃置：计一次 queue_full{destination}，是预算线拒收
+	// 的唯一计数点。
+	Drop(series parser.Series)
 	// Close 停机冲刷（fanout 并行调用各目的地）。
 	Close(flushCtx context.Context)
 }
 
-// destState 持一个目的地及其等待上限与指标句柄。
+// destState 持一个目的地。
 type destState struct {
-	egress  destEgress
-	maxWait time.Duration
-	dm      *observation.DestMetrics
+	egress destEgress
 }
 
-// Fanout 将 sink 的单一出口扇出到 N 个对称目的地：先对全部目的地
-// TryAdd 非阻塞入队，再对拥塞目的地并发等待 Add——本条 series 无任何
-// 接纳时等至父 ctx（抓取预算），首个接纳后其余等待从该时刻起受
-// queue.max_wait 封顶（见 addConcurrent）；返回各目的地结果的逻辑与，
-// 丢弃计数一律收敛在目的地侧。
+// Fanout 将 sink 的单一出口扇出到 N 个对称目的地，按水位带判定：
+//
+//   - 阶段一：全目的地 TryAdd（1× 正常线，非阻塞微秒级）。任一
+//     接纳即数据有宿主。
+//   - 有宿主：仍满者各以 TryAddSlow 重试一次（2× 慢线，慢目的地
+//     双倍吸收）；仍拒则 Drop 立即丢弃（queue_full{destination}）。
+//     生产者零等待零拖慢，快目的地永不因慢目的地减速。
+//   - 无宿主（全部预算满，含最快者）：背压——暂停流式解析，等待
+//     任一目的地腾出正常预算余位（HasRoom），上限为本轮剩余预算
+//     （父 ctx，即 scrape_timeout 减已耗时）；到点整轮由抓取超时
+//     丢弃（Rollback，up=0）。父 ctx 无截止点时（up=0 健康序列
+//     走长生命周期 pool ctx）没有可等的预算，直接逐目的地 Drop。
+//
+// 水位带是逐条判定的瞬时状态：正常带（pending<1×）= 正常目的地；
+// 慢带（1×–2×）= 仅当别处有宿主时准入；worker 尽力排空保证排水
+// 恢复后水位迅速落回正常带。max_wait 概念不存在：唯一的等待是
+// 无宿主背压，且只受轮预算约束。
 type Fanout struct {
 	dests []*destState
 }
@@ -42,42 +60,105 @@ type Fanout struct {
 func NewFanout(senders []*Sender) *Fanout {
 	dests := make([]*destState, len(senders))
 	for i, s := range senders {
-		dests[i] = &destState{
-			egress:  s,
-			maxWait: time.Duration(s.cfg.Queue.MaxWait),
-			dm:      s.dm,
-		}
+		dests[i] = &destState{egress: s}
 	}
 	return &Fanout{dests: dests}
 }
 
-// Add 两阶段扇出单个 series（见类型注释）；阶段二各目的地的等待并行，
-// 无宿主时等至抓取预算、首个接纳后其余等待受 max_wait 封顶，耗时分别
-// 记入 promwriter_egress_wait_seconds。
+// addSlowRetry 对有宿主后被拒的目的地走慢线：接纳或显式弃置，
+// 返回该目的地是否最终持有本条。
+func addSlowRetry(d *destState, series parser.Series) bool {
+	accepted, gate := d.egress.TryAddSlow(series)
+	if accepted {
+		return true
+	}
+	if !gate {
+		d.egress.Drop(series)
+	}
+	return false
+}
+
+// Add 对全部目的地执行水位带扇出，返回各目的地最终结果的逻辑与
+// （丢弃计数一律收敛在目的地侧）。ctx 为本轮抓取上下文：界定无
+// 宿主背压的上限；无截止点的 ctx（健康序列 Emit）跳过背压直接
+// 弃置，避免无界等待阻塞调用方。
 func (f *Fanout) Add(ctx context.Context, series parser.Series) bool {
+	var full []*destState // 预算满（未计数），可重试
 	ok := true
-	hasHome := false
-	var congested []*destState
-	// 阶段一（快者优先）：全目的地非阻塞入队，零等待。
+	home := false
 	for _, d := range f.dests {
-		accepted, c := d.egress.TryAdd(series)
-		if accepted {
-			hasHome = true
-			continue
+		if accepted, gate := d.egress.TryAdd(series); accepted {
+			home = true
+		} else if gate {
+			ok = false // 门控拒收已计数，终局
+		} else {
+			full = append(full, d)
 		}
-		if c {
-			// 拥塞：留待阶段二决定该目的地的最终结果。
-			congested = append(congested, d)
-			continue
+	}
+	if home {
+		for _, d := range full {
+			if !addSlowRetry(d, series) {
+				ok = false
+			}
 		}
-		// 非拥塞失败已在目的地侧计数（breaker_open / clock_skew）。
-		ok = false
+		return ok
 	}
-	// 阶段二（有界等待）：拥塞目的地并发等待，语义见 addConcurrent。
-	if !f.addConcurrent(ctx, series, congested, hasHome) {
-		ok = false
+
+	// 无宿主：全部目的地正常预算满。无截止点的父 ctx（如 up=0
+	// 健康序列的长生命周期 pool ctx）没有可等的预算，直接弃置。
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		for _, d := range full {
+			d.egress.Drop(series)
+		}
+		return false
 	}
-	return ok
+
+	// 背压：暂停解析，等任一目的地腾出正常预算余位；上限为父
+	// ctx 剩余预算（轮超时后整轮由抓取侧丢弃，此处逐目的地计
+	// 弃置后放行）。
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			for _, d := range full {
+				d.egress.Drop(series)
+			}
+			return false
+		case <-ticker.C:
+			room := false
+			for _, d := range full {
+				if d.egress.HasRoom() {
+					room = true
+					break
+				}
+			}
+			if !room {
+				continue
+			}
+		}
+		// 有腾位：仅重试预算满的目的地；门控拒收者终局已计，不再
+		// 打扰（重复 TryAdd 会在目的地侧重复计数）。
+		still := make([]*destState, 0, len(full))
+		for _, d := range full {
+			if accepted, gate := d.egress.TryAdd(series); accepted {
+				home = true
+			} else if gate {
+				ok = false
+			} else {
+				still = append(still, d)
+			}
+		}
+		if home {
+			for _, d := range still {
+				if !addSlowRetry(d, series) {
+					ok = false
+				}
+			}
+			return ok
+		}
+		full = still
+	}
 }
 
 // Close 并行停机冲刷全部目的地（共享同一 flush 窗口）。

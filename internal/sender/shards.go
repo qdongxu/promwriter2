@@ -63,23 +63,60 @@ func New(cfg *config.RemoteWriteConfig, clock *ClockMonitor, metrics *observatio
 	return s, nil
 }
 
-// Add enqueues one series. When the shard queue is full and the remote is
-// healthy it blocks until the worker makes room, bounded by ctx. It returns
-// false (dropped, counted) when the breaker is open or ctx is done first.
+// Add enqueues one series without blocking (the sink.Egress contract).
+// A budget-line refusal is final here and counted queue_full exactly
+// once; a gate refusal (breaker open, clock gate closed) is counted by
+// the shard. ctx stays in the signature but is not consulted — enqueue
+// never waits, and the scrape round as a whole stays bounded by
+// scrape_timeout.
 func (s *Sender) Add(ctx context.Context, series parser.Series) bool {
-	h := series.Labels.Hash()
-	sh := s.shards[int(h%uint64(len(s.shards)))]
-	return sh.add(ctx, series)
+	accepted, gate := s.TryAdd(series)
+	if accepted {
+		return true
+	}
+	if !gate {
+		s.Drop(series)
+	}
+	return false
 }
 
-// TryAdd enqueues one series without blocking. congested=true means the
-// queue is full but the remote is healthy (a bounded Add wait may still
-// succeed); congested=false means the breaker is open or the clock gate is
-// closed — the samples were already counted as dropped.
-func (s *Sender) TryAdd(series parser.Series) (accepted, congested bool) {
+// TryAdd enqueues one series without blocking at the normal admission
+// line (queue.max_pending). gateClosed=true marks a final refusal
+// already counted (breaker open, clock gate closed); gateClosed=false
+// marks a full budget line — the caller owns the drop accounting.
+func (s *Sender) TryAdd(series parser.Series) (accepted, gateClosed bool) {
 	h := series.Labels.Hash()
 	sh := s.shards[int(h%uint64(len(s.shards)))]
 	return sh.tryAdd(series)
+}
+
+// TryAddSlow retries the admission at the doubled slow-mode line
+// (2 x queue.max_pending), reached only when another destination has
+// already accepted this series.
+func (s *Sender) TryAddSlow(series parser.Series) (accepted, gateClosed bool) {
+	h := series.Labels.Hash()
+	sh := s.shards[int(h%uint64(len(s.shards)))]
+	return sh.tryAddSlow(series)
+}
+
+// HasRoom reports whether any shard's normal admission line has room,
+// without counting anything: the fanout polls it while backpressuring.
+func (s *Sender) HasRoom() bool {
+	for _, sh := range s.shards {
+		if sh.hasRoom() {
+			return true
+		}
+	}
+	return false
+}
+
+// Drop counts the series as queue_full for this destination: the
+// explicit final give-up after budget-line refusals (the shard refuses
+// without counting so retries stay honest).
+func (s *Sender) Drop(series parser.Series) {
+	h := series.Labels.Hash()
+	sh := s.shards[int(h%uint64(len(s.shards)))]
+	sh.drop(series)
 }
 
 // Close stops all shards after a final flush bounded by the given context.
@@ -102,45 +139,51 @@ func (s *Sender) Close(flushCtx context.Context) {
 
 // shard is one hash-partitioned queue with a single worker and a circuit breaker.
 type shard struct {
-	idx        int
-	queue      chan parser.Series
-	client     *Client
-	clock      *ClockMonitor
-	batch      *Batcher
-	cfg        *config.RemoteWriteConfig
-	metrics    *observation.Metrics
-	logger     *slog.Logger
-	stopCh     chan struct{}
-	open       atomic.Bool
-	failures   int
-	pending    atomic.Int64
-	maxPending int64
-	dm         *observation.DestMetrics
-	shardLabel string
+	idx          int
+	queue        chan parser.Series
+	client       *Client
+	clock        *ClockMonitor
+	batch        *Batcher
+	cfg          *config.RemoteWriteConfig
+	metrics      *observation.Metrics
+	logger       *slog.Logger
+	stopCh       chan struct{}
+	open         atomic.Bool
+	failures     int
+	pending      atomic.Int64
+	normalBudget int64 // phase-one admission line (1 × max_pending samples)
+	slowBudget   int64 // slow-mode admission line (2 ×); the channel is pre-allocated to this size
+	dm           *observation.DestMetrics
+	shardLabel   string
 }
 
 // breakerThreshold is the number of consecutive failed flushes that opens the breaker.
 const breakerThreshold = 2
 
-// backpressurePoll is how often a blocked add re-checks the breaker state.
-const backpressurePoll = 20 * time.Millisecond
-
 func newShard(idx int, cfg *config.RemoteWriteConfig, client *Client, clock *ClockMonitor, dm *observation.DestMetrics, logger *slog.Logger) *shard {
-	maxPending := int64(cfg.Queue.MaxPendingSamples)
+	// Water-band budgets: normal admission allows up to queue.max_pending_
+	// samples (the phase-one line every destination, fast or slow, admits
+	// against); a destination refused while some other destination accepted
+	// retries once against the doubled slow line (slow-mode headroom). The
+	// channel pre-allocates the doubled slots so the slow band needs no
+	// resize; hasRoom (the backpressure probe) watches the normal line.
+	normalBudget := int64(cfg.Queue.MaxPendingSamples)
+	slowBudget := 2 * normalBudget
 	sh := &shard{
 		idx: idx,
 		// Slot bound: every queued element carries at least one sample; chunkier
 		// series are bounded by the pending counter.
-		queue:      make(chan parser.Series, maxPending),
-		client:     client,
-		clock:      clock,
-		batch:      newBatcher(cfg.Batch.Samples, cfg.Batch.Bytes, newMetadataCache()),
-		cfg:        cfg,
-		dm:         dm,
-		logger:     logger,
-		stopCh:     make(chan struct{}),
-		maxPending: maxPending,
-		shardLabel: strconv.Itoa(idx),
+		queue:        make(chan parser.Series, slowBudget),
+		client:       client,
+		clock:        clock,
+		batch:        newBatcher(cfg.Batch.Samples, cfg.Batch.Bytes, newMetadataCache()),
+		cfg:          cfg,
+		dm:           dm,
+		logger:       logger,
+		stopCh:       make(chan struct{}),
+		normalBudget: normalBudget,
+		slowBudget:   slowBudget,
+		shardLabel:   strconv.Itoa(idx),
 	}
 	sh.setBreaker(false)
 	return sh
@@ -157,53 +200,74 @@ func (sh *shard) updateQueueGauge() {
 	sh.dm.SetQueueLength(sh.shardLabel, float64(sh.pending.Load()))
 }
 
-// tryAdd attempts a non-blocking enqueue. (true, false): queued.
-// (false, true): queue full but remote healthy (retryable by a bounded wait).
-// (false, false): breaker open or clock gate closed — already counted as
-// dropped here; callers must not double-count.
-func (sh *shard) tryAdd(series parser.Series) (accepted, congested bool) {
+// tryAdd attempts a non-blocking enqueue against the normal (phase-one)
+// budget line. gateClosed=true means the refusal is final and already
+// counted here (breaker open or clock gate closed). gateClosed=false means
+// the normal line is full: the refusal is retryable and NOT counted — the
+// fanout either retries it in slow mode or settles it with an explicit
+// drop, the only place queue_full is counted for this series.
+func (sh *shard) tryAdd(series parser.Series) (accepted, gateClosed bool) {
 	n := int64(len(series.Samples) + len(series.Histogram))
 	// Environment error confirmed: fail fast, no queuing.
 	if sh.open.Load() {
 		sh.dm.AddDrop("breaker_open", float64(n))
-		return false, false
+		return false, true
 	}
 	// Clock gate closed: the local clock is untrustworthy, nothing is enqueued.
 	if !sh.clock.allowed() {
 		sh.dm.AddDrop("clock_skew", float64(n))
-		return false, false
+		return false, true
 	}
-	if sh.pending.Load()+n <= sh.maxPending {
+	if sh.pending.Load()+n <= sh.normalBudget {
 		select {
 		case sh.queue <- series:
 			sh.pending.Add(n)
 			return true, false
 		default:
-			// Slot raced away; caller falls back to the bounded wait.
+			// Slot raced away between the budget check and the send.
 		}
 	}
-	return false, true
+	return false, false
 }
 
-func (sh *shard) add(ctx context.Context, series parser.Series) bool {
-	for {
-		accepted, congested := sh.tryAdd(series)
-		if accepted || !congested {
-			return accepted
-		}
-		// Backpressure: wait for the worker to make room, interruptible by
-		// producer ctx and shutdown.
+// tryAddSlow retries once against the doubled slow budget: only reached
+// when some other destination already accepted this series, so this one
+// drains slower than its siblings and gets double headroom. Same counting
+// contract as tryAdd: gate refusals are final and counted here; a full
+// slow line is refused uncounted and the fanout settles it with drop.
+func (sh *shard) tryAddSlow(series parser.Series) (accepted, gateClosed bool) {
+	n := int64(len(series.Samples) + len(series.Histogram))
+	if sh.open.Load() {
+		sh.dm.AddDrop("breaker_open", float64(n))
+		return false, true
+	}
+	if !sh.clock.allowed() {
+		sh.dm.AddDrop("clock_skew", float64(n))
+		return false, true
+	}
+	if sh.pending.Load()+n <= sh.slowBudget {
 		select {
-		case <-ctx.Done():
-			sh.dm.AddDrop("queue_full", float64(len(series.Samples)+len(series.Histogram)))
-			return false
-		case <-sh.stopCh:
-			sh.dm.AddDrop("queue_full", float64(len(series.Samples)+len(series.Histogram)))
-			return false
-		case <-time.After(backpressurePoll):
-			// Re-check breaker state and budget.
+		case sh.queue <- series:
+			sh.pending.Add(n)
+			return true, false
+		default:
 		}
 	}
+	return false, false
+}
+
+// hasRoom probes whether this destination could accept one more series
+// against the normal line. It never counts: the fanout polls it while
+// backpressured (case B) and settles the outcome itself.
+func (sh *shard) hasRoom() bool {
+	return !sh.open.Load() && sh.clock.allowed() && sh.pending.Load() < sh.normalBudget
+}
+
+// drop settles a finally-refused series: the only place a budget-line
+// refusal is counted (queue_full).
+func (sh *shard) drop(series parser.Series) {
+	n := int64(len(series.Samples) + len(series.Histogram))
+	sh.dm.AddDrop("queue_full", float64(n))
 }
 
 func (sh *shard) stop() { close(sh.stopCh) }
@@ -243,6 +307,11 @@ func (sh *shard) run(wg *sync.WaitGroup) {
 		}
 		select {
 		case series := <-sh.queue:
+			// Drain-as-much-as-possible: the pop loop keeps taking while
+			// the queue has items, flushing at the batch thresholds, so a
+			// send cycle empties the queue up to those caps (or the queue
+			// max) — freeing admission room quickly for backpressured
+			// producers.
 			sh.pending.Add(-int64(len(series.Samples) + len(series.Histogram)))
 			// Residue enqueued before the gate closed: discard, never send.
 			if !sh.clock.allowed() {

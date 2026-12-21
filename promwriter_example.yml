@@ -185,12 +185,13 @@ remote_write:
     #   X-Tenant: team-a
 
     # ---- 第二目的地（高可用示例：任一目的地故障不影响其余）----
-    # 每个条目独立拥有队列/熔断/认证/批参数；扇出时健康目的地零延误入队，
-    # 拥塞目的地：无任何接纳时等待受抓取超时约束；首个目的地接纳后最多再等 queue.max_wait 即按 queue_full 丢弃（仅该目的地）。
+    # 每个条目独立拥有队列/熔断/认证/批参数；扇出为水位带准入：每个目的地
+    # 正常线一次 TryAdd；被拒且有宿主时以两倍慢线再试一次，仍满即
+    # 显式弃置 queue_full{destination}（仅该目的地，生产者零等待）。
     # - name: backup
     #   url: http://prom-backup:9090/api/v1/write
     #   queue:
-    #     max_wait: 3s                   # 慢接收端可单独调大等待上界
+    #     max_pending_samples: 50000 # 慢接收端可单独调大吸收容量（实际队列容量为其两倍）
 
     # ---- 调优（注释值即默认值，按需修改）----
     # timeout: 30s              # 单次 POST 尝试超时
@@ -201,17 +202,16 @@ remote_write:
     #                            # ÷ 单请求延迟。
     # queue:
     #   max_pending_samples: 10000
-    #                            # 每 shard 已入队未发送的样本预算。突发抓取
-    #                            # 由它吸收：远端健康时队列满 → 背压等待抓取
-    #                            # 放慢（不丢数据），而不是丢弃。队列 chan 槽位
-    #                            # 按预算预分配：常驻地板 ≈ shards × 预算
-    #                            # × ~100B（默认 ~1MB，与负载无关）；样本在途
-    #                            # 上限 ≈ shards × 预算 × ~200B。
+    #                            # 每 shard 正常准入线；慢模式吸收至其两倍
+    #                            # （水位带下队列是唯一吸收层，v1.5.0 起有
+    #                            # 宿主立即弃、无宿主背压上限本轮剩余预算；
+    #                            # 快者只用 1× 永不扩容）。队列 chan 槽位
+    #                            # 按两倍预建：常驻地板 ≈ shards × 2 × 预算
+    #                            # × ~100B（默认 ~2MB，与负载无关）；样本在途
+    #                            # 上限 ≈ shards × 2 × 预算 × ~200B。
     #                            # kube-state-metrics 级深突发（单轮 20-30MB）
     #                            # 需按下方 k8s 画像整体调高。
-    #   max_wait: 1s             # 首个接纳后对拥塞目的地的等待上界（默认 1s）：
-    #                            # 超过即按 queue_full 丢弃该目的地本轮样本。
-    #                            # 需要旧版"等至抓取超时"的背压行为时调大。
+    #                            # 字段仍被解析，配置它会产生启动告警。
     #                            # 多目的地时内存上界 = Σ 各条目分项之和
     # batch:
     #   samples: 2000           # 每请求样本数阈值
@@ -298,10 +298,10 @@ remote_write:
 #   接收端 5xx/断网 → 指数退避重试；429 尊重 Retry-After；4xx 直接丢弃；
 #                    多目的地时任一接收端故障仅影响该目的地（独立熔断），
 #                    其余目的地正常收数
-#   突发抓取       → 队列吸收（max_pending_samples）；远端追不上时背压，
-#                    抓取放慢（scrape_duration 变长）而不是丢数据；多目的
-#                    地时首个接纳后其余拥塞目的地最多等 queue.max_wait 即丢弃，
-#                    健康目的地零延误
+#   突发抓取       → 慢线吸收（容量至 2 × max_pending_samples）；
+#                    慢线尽显式弃置 queue_full{destination}（仅该目的
+#                    地，生产者零等待）；全部目的地满（无宿主）→ 背压
+#                    上限本轮剩余预算；慢接收端可调大预算扩大吸收
 #   推送持续失败   → 熔断打开（promwriter_shard_breaker_open{destination,shard}=1）：
 #                    不再积压，清空队列快速丢弃（fail fast），每
 #                    probe_interval 探测一次远端（有新数据用新数据，否则空
@@ -316,12 +316,10 @@ remote_write:
 #                    重新发送（以测量代替固定 start_delay 等待，门控期间
 #                    抓取照常运行）
 #   丢弃计数       → promwriter_dropped_samples_total{destination,reason=...}
-#                    reason ∈ {queue_full（首个接纳后拥塞等待超过 queue.max_wait，或
-#                    背压等到放弃：抓取超时/停机）, breaker_open, clock_skew,
+#                    reason ∈ {queue_full（有宿主慢线尽/无宿主背压预算尽，
+#                    显式弃置该目的地本条）, breaker_open, clock_skew,
 #                    non_retryable, out_of_order, duplicate, retries_exhausted,
 #                    scrape_rollback}
-#   扇出等待       → promwriter_egress_wait_seconds{destination}：拥塞目的
-#                    地的阶段二等待耗时（区分"排水慢"与"吞吐不足"）
 #   热加载         → SIGHUP 或 POST /-/reload；新配置校验失败时旧管线原样继续
 #   自观测         → -http.listen（默认 :9199）的 /metrics、/-/healthy、/-/ready；
 #                    上方自监控 job 默认开启，把 promwriter_* 也推到远端

@@ -2,7 +2,7 @@
 
 ## 1. 定义与范围
 
-本文档定义 remote_write 段的数组化改造：支持配置多个远端写入目的地，各目的地独立接收全量抓取数据。发送语义为"快者优先、有界等待、超限即弃"：健康目的地不被拥塞目的地延误，拥塞目的地获得有界等待，持续拥塞目的地按丢弃策略收敛。时钟检查为全局单例，轮询探测各接收端。改造目的为高可用：至少一个目的地正常工作即视为数据链路正常。
+本文档定义 remote_write 段的数组化改造：支持配置多个远端写入目的地，各目的地独立接收全量抓取数据。发送语义为"非阻塞入队、双倍吸收、满即丢弃"（v1.5.0 定稿）：每个目的地容量翻倍的队列非阻塞接纳，双倍预算尽即立刻丢弃该目的地本条，生产者永不等待——快目的地不因慢目的地延误，慢目的地获得两倍吸收。时钟检查为全局单例，轮询探测各接收端。改造目的为高可用：至少一个目的地正常工作即视为数据链路正常。
 
 本文档覆盖配置格式、运行时语义、故障隔离分析、时钟检查设计、指标变更、停机与热加载、内存模型与实施计划。不涉及 RW1 降级（promwriter 为 RW2-only，维持不变）。
 
@@ -21,7 +21,7 @@
 
 1. `remote_write` 改为数组；每个条目包含名称（`name`）与完整独立配置（认证、headers、timeout、shards、queue、batch、retry、flush_on_shutdown），各字段语义与现状相同。
 2. 快者优先：健康目的地的入队时刻不受拥塞目的地影响。
-3. 拥塞目的地（远端健康但排水慢）获得有界等待；等待超限按该目的地维度丢弃（fail fast），不影响其余目的地。
+3. 拥塞目的地（远端健康但排水慢）获得水位带吸收：正常准入线 1×，被拒且别处已有宿主时放开至慢线 2×；慢线尽按该目的地维度立即弃置（fail fast），不影响其余目的地，也不拖慢抓取。全部目的地正常线满（无宿主）时触发背压：暂停流式解析等待任一腾位，上限为本轮剩余预算（scrape_timeout − 已耗时），到点丢弃当轮。
 4. 故障目的地（远端持续 5xx/网络错误）立即 fail-fast，不阻塞抓取。
 5. 高可用为改造目的：至少一个目的地正常工作时，数据链路视为正常。
 6. 时钟检查为全局单例：假设各接收端时钟一致（同一 NTP 基础设施），轮询探测取任一成功读数即为有效。
@@ -52,57 +52,46 @@
 
 每个条目独立 `ClockMonitor` 与独立门控（探测各自接收端）。该方案消除"远端时钟一致"假设，但引入目的地间门控行为差异、N 个探测循环与 N 条偏差序列，且本地时钟错误（门控要防御的实际场景）对全部目的地同时成立，独立门控不提供额外保护。否决；采纳全局单例加轮询探测（第 7 节）。
 
-## 3. 总体方案：两阶段扇出 + 目的地独立
+## 3. 总体方案：水位带扇出 + 目的地独立
 
-扇出点位于 sink 的 `Egress` 边界（`internal/sink/appender.go` 中 `Egress interface { Add(ctx, series) bool }`）。新增 `Fanout` 类型实现同一接口，内部为两阶段：
+扇出点位于 sink 的 `Egress` 边界（`internal/sink/appender.go` 中 `Egress interface { Add(ctx, series) bool }`）。新增 `Fanout` 类型实现同一接口，内部为纯非阻塞尝试：
 
 ```go
 // internal/sender/fanout.go
 
-// destEgress 是扇出目的地的能力集：非阻塞尝试 + 有界阻塞等待。
+// destEgress 是扇出目的地的能力集：非阻塞入队 + 停机。
 type destEgress interface {
-    // TryAdd 非阻塞尝试入队。accepted=false 且 congested=true 表示
-    // 队列满但远端健康（可等待重试）；accepted=false 且 congested=false
-    // 表示熔断打开或时钟门控关闭（已计数丢弃，不可重试）。
-    TryAdd(series parser.Series) (accepted, congested bool)
-    Add(ctx context.Context, series parser.Series) bool
+    // TryAdd 非阻塞入队。false 表示拒收（队列满、熔断打开或时钟
+    // 门控关闭），丢弃已在目的地侧计数，扇出无需重试或等待。
+    TryAdd(series parser.Series) bool
+    // Close 停机冲刷（fanout 并行调用各目的地）。
+    Close(flushCtx context.Context)
 }
 
 type Fanout struct {
-    dests []*destState // 目的地 + 该条目的 queue.max_wait
+    dests []*destState
 }
 
 func (f *Fanout) Add(ctx context.Context, series parser.Series) bool {
+    // 每个目的地一次非阻塞尝试：有量即接纳（微秒级），双倍预算
+    // 尽即立刻丢弃该目的地本条（queue_full{destination}）。生产
+    // 者永不等待，快目的地不因慢目的地减速；整轮仍由 scrape ctx
+    // 界定。返回各目的地结果的逻辑与。
     ok := true
-    var congested []*destState
-    // 阶段一（快者优先）：全目的地非阻塞入队，零等待。
     for _, d := range f.dests {
-        accepted, c := d.egress.TryAdd(series)
-        if accepted {
-            continue
-        }
-        if c {
-            congested = append(congested, d)
-        }
-        // 非拥塞失败已在 TryAdd 内计数（breaker_open / clock_skew）
-    }
-    // 阶段二（并发等待）：仅拥塞目的地；无宿主时随父 ctx，首个接纳后各自受 queue.max_wait 封顶。
-    for _, d := range congested {
-        wctx, cancel := context.WithTimeout(ctx, d.maxWait)
-        if !d.egress.Add(wctx, series) {
+        if !d.egress.TryAdd(series) {
             ok = false
         }
-        cancel()
     }
     return ok
 }
 ```
 
-每个目的地为独立的 `sender.Sender` 实例：独立分片队列（按 label hash 路由，保持每系列顺序）、独立熔断器、独立 `Client`（认证独立解析）、独立 `Batcher`。时钟门控为全局单例：全部 `Sender` 读取同一 `ClockMonitor` 的门控状态（第 7 节）。sink 代码不变（仍持有单一 `Egress` 字段）；`buildPipeline` 构造 `Fanout` 并注入 sink。
+每个目的地为独立的 `sender.Sender` 实例：独立分片队列（按 label hash 路由，保持每系列顺序；容量为 `queue.max_pending_samples` 的两倍——非阻塞出口下队列是唯一吸收层，双倍预算给慢排水目的地头部空间）、独立熔断器、独立 `Client`（认证独立解析）、独立 `Batcher`。时钟门控为全局单例：全部 `Sender` 读取同一 `ClockMonitor` 的门控状态（第 7 节）。sink 代码不变（仍持有单一 `Egress` 字段）；`buildPipeline` 构造 `Fanout` 并注入 sink。
 
-阶段一的语义保证：健康目的地的 series 在本阶段即入队，其入队时刻先于任何拥塞目的地的等待（需求 2）。阶段二对拥塞目的地**并发**等待：本条 series 尚无任何接纳时，各等待仅受父上下文（scrape ctx，即抓取预算）约束；任一目的地接纳（阶段一或并发等待）后，其余等待从该时刻起各自受 `queue.max_wait` 封顶。父上下文仍为一切等待的总上限。多个拥塞目的地的等待并行，时长不再成倍累加；扇出对每个 series 顺序执行（阶段二全部结束后才处理下一条），目的地内的系列顺序保持（RW2 要求）。
+语义保证（v1.5.0 定稿）：入队对每个目的地一次非阻塞尝试——健康目的地瞬时接纳；双倍队列预算尽的目的地立刻丢弃本条并计 `queue_full{destination}`，不影响其余目的地，也不占用任何等待时间。任何形式的入队等待（v1.4.1 两阶段有界等待与其后的并发等待版）均被 3M 停顿实测否定：等待发生在共享的抓取 flush 路径内，慢目的地的等待拖慢流式解析、拉长整轮，快目的地同样受损（快者每轮送达仅约 2%，见 §11 实施记录）。`queue.max_wait` 已移除（含该键的旧配置将加载失败，需删除该行）；扇出对每个 series 顺序执行，目的地内的系列顺序保持（RW2 要求）。
 
-时钟旁路（内置 promwriter-clock 作业的出口）不使用两阶段：各目的地的 `ClockLane` 为同步发送，时钟作业的 flush 顺序调用各 lane 的 `Add`，受抓取上下文界定（现有语义，目的地数量建议 ≤ 4）。
+时钟旁路（内置 promwriter-clock 作业的出口）不经扇出合并：各目的地的 `ClockLane` 为同步发送，时钟作业的 flush 顺序调用各 lane 的 `Add`，受抓取上下文界定（现有语义，目的地数量建议 ≤ 4）。
 
 ### 3.1 流程与并发视图
 
@@ -123,8 +112,8 @@ func (f *Fanout) Add(ctx context.Context, series parser.Series) bool {
     │   flush：逐 series 调 Egress.Add(scrapeCtx)
     │   ← sink 出口边界：sink 不感知目的地数量
     ▼
- ④ Fanout ─── 阶段一：对全部目的地 TryAdd（非阻塞，零等待）
-    │             阶段二：拥塞目的地并发 Add（无宿主随父 ctx；首个接纳后 ≤ max_wait，超时丢 queue_full）
+    A. 对全部目的地各执行一次 TryAdd（非阻塞，正常准入线 1×，微秒级）
+    │             双倍预算尽 → 立刻丢该目的地本条（queue_full{destination}）
     │             返回值 = 各目的地结果的逻辑与
     │
     ├───────────────┬───────────────┬────── …（共 D 个目的地，结构完全对称）
@@ -148,21 +137,21 @@ func (f *Fanout) Add(ctx context.Context, series parser.Series) bool {
 | ① scrape pool | 抓取侧 | 每 job 一个 pool | 周期抓取 target 的 metrics body | 抓取失败/超时计 scrape error，不产生数据 |
 | ② parser | 抓取侧 | 抓取 goroutine 内 | body 解析为 series 流 | 解析错误的样本直接丢弃 |
 | ③ Appender | sink | 每次抓取一个 | 攒批并触发 flush；staleness 标记经 Emit 直通 | Rollback 时丢尾部计 scrape_rollback |
-| ④ Fanout | sink 的 Egress 边界 | 调用方（抓取 flush）goroutine | 两阶段扇出：先全目的地零等待，后拥塞者并发等待 | 无宿主时上限为抓取预算；首个接纳后其余等待自该时刻受 max_wait（默认 1s）封顶；超时仅丢该目的地副本（queue_full），已入队目的地不受影响 |
+| ④ Fanout | sink 的 Egress 边界 | 调用方（抓取 flush）goroutine | 水位带扇出：阶段一每目的地一次 TryAdd（1× 线，非阻塞）；有宿主被拒者慢线（2×）重试一次 | 慢线尽显式弃置该目的地本条 queue_full；无宿主背压（轮预算界定） |
 | ⑤ shard 路由 | 目的地 sender | 每 shard 一个 goroutine | Labels.Hash() % Shards 定向入队，同 label 恒入同分片（保序） | 无 |
-| ⑥ 分片队列 | 目的地 sender | 有界 chan（每分片一个） | 缓冲吸收瞬时不匹配；水位即背压判定点 | 队列满 → 进入 ④ 阶段二等待；超时丢 queue_full |
+| ⑥ 分片队列 | 目的地 sender | 有界 chan（每分片一个，预建 2×max_pending_samples 槽位） | 唯一吸收层：正常准入线 1×max_pending，慢模式（别处有宿主）放开至 2×，吸收慢排水突发 | 正常线满 → ④ 转慢线/背压 |
 | ⑦ Batcher | 目的地 sender | shard goroutine | 按样本数/字节数/tick 攒批，snappy+RW2 编码 | 无 |
 | ⑧ 发送前检查 | 目的地 sender | shard goroutine | 读熔断器状态与全局时钟门控（原子读，无阻塞） | 熔断开丢 breaker_open；门控关丢 clock_skew |
 | ⑨ Client | 目的地 sender | shard goroutine 同步调用 | 认证（四选一）、重试退避、HTTP 发送 | 连续 2 次发送失败 → 熔断开；重试耗尽丢 retries_exhausted |
 
-图 B 给出 goroutine 边界。抓取 flush 调用方只执行阶段一与阶段二的入队；发送耗时全部发生在目的地各自的 shard goroutine 内，两侧 goroutine 之间无共享队列、无共享锁、无共享连接。
+图 B 给出 goroutine 边界。抓取 flush 调用方只执行非阻塞入队与（仅无宿主时）轮预算内的背压等待；发送耗时全部发生在目的地各自的 shard goroutine 内，两侧 goroutine 之间无共享队列、无共享锁、无共享连接。
 
 ```text
 ┌ 抓取 goroutine（每 job；15s 一轮）─────────────────────┐
 │ 抓取 → 解析 → Appender.flush → Fanout.Add              │
-│ 阻塞上界：无宿主=scrape ctx 剩余；首个接纳后=max_wait；正常时零等待 │
+│ 阻塞上界：有宿主为零（入队非阻塞）；无宿主为本轮剩余预算（背压），整轮受 scrape ctx 界定 │
 └───────────────┬───────────────────────┬───────────────┘
-                │ 阶段一：入队（非阻塞） │
+                │ 入队（非阻塞） │
         ┌───────▼────────┐      ┌───────▼────────┐
         │ A 的 shard      │      │ B 的 shard      │
         │ goroutine ×4    │      │ goroutine ×4    │
@@ -183,7 +172,7 @@ func (f *Fanout) Add(ctx context.Context, series parser.Series) bool {
 秒         0         5         10        15        20
            │         │         │         │         │
 周期 n     ├────────── 抓取+解析+flush ───┤
-入队       ▲ t≈0：fanout 阶段一，A、B 同刻零等待入队
+入队       ▲ t≈0：fanout 非阻塞入队，A、B 同刻完成
 A 发送         ████                       2s，t≈2–4（A 自己的 tick 触发）
 B 发送         ████████████████           8s，t≈2–10（B 自己的 tick 触发）
 B 队列      ▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂         t=10 水位归零，空置 5s 等下一批
@@ -198,10 +187,10 @@ B 队列      ▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂         
 B 批次     批1                           批2            （每 15s 到一批）
 B 发送     ▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓   每批 20s > 到达间隔 15s
 B 队列                                    批2 排队  批2 仍未完 … 水位每周期 +1 批
-持续       若干周期后队列打满（默认 1 分片 × 10000 样本；总容量 = shards × max_pending_samples）
-打满后     fanout 阶段二（并发）：无接纳时等至抓取预算，首个接纳后其余等 max_wait（默认 1s）
-           → 超时丢该 series（queue_full{destination=B}），仅丢 B
-A          阶段一零等待入队 + 独立 goroutine 发送，全程不受影响
+持续       若干周期后正常线打满（默认 1 分片 × 1 万准入；慢线至多 2 万；chan 预建 2×max_pending_samples）
+打满后     有宿主：被拒者慢线 2× 吸收，慢线尽 → 显式弃置该目的地本条（queue_full{destination=B}），仅丢 B，无等待
+           无宿主（A、B 正常线同满）：背压——暂停解析等待任一腾位，上限本轮剩余预算，到点丢弃当轮（Rollback）
+A          快目的地接纳时零等待零减速；A 自身正常线满时进入背压受轮预算保护，永不因 B 慢而扩预算
 ```
 
 图 E 给出旁路与控制链路。全局 ClockMonitor 与每目的地一条 ClockLane 均不经过 ④–⑨ 的队列路径；热加载为整体重建。
@@ -242,8 +231,7 @@ remote_write:
     # shards / batch / retry / flush_on_shutdown
     # 全部沿用现有字段与语义，每条目独立生效。
     queue:
-      max_pending_samples: 10000   # 每分片预算（chan 按预算预分配，≈1MB 地板/分片）
-      max_wait: 1s                 # 首个接纳后的等待上限（新增字段）
+      max_pending_samples: 10000   # 每分片正常准入线；慢模式（别处有宿主时）放开至 2×（chan 按双倍预建）
   - name: prom-b
     url: http://prom-b:9090/api/v1/write
 ```
@@ -253,13 +241,12 @@ remote_write:
 | 字段 | 位置 | 默认值 | 语义 |
 | --- | --- | --- | --- |
 | `name` | 每条目 | `rw-<序号>` | 目的地标识，用于指标 `destination` 标签、日志与告警 |
-| `queue.max_pending_samples` | 每条目 | 10000/分片 | 每分片待发送样本预算（界内存；chan 槽位按预算预分配，构成本目的地常驻内存地板，默认 1 分片 ≈ 1MB；深突发部署显式调高） |
-| `queue.max_wait` | 每条目 | 1s | 首个目的地接纳后，其余拥塞目的地自接纳时刻起的等待上限；超限按 `queue_full` 丢弃该目的地样本（新增字段，界时间）。无任何接纳时等待受抓取预算（scrape_timeout）约束，不受此值截断 |
+| `queue.max_pending_samples` | 每条目 | 10000/分片 | 每分片正常准入线（1×）；被拒且别处已有宿主时放开至慢线 2×（chan 预建 2× 槽位，容量 2×10000=2 万样本）；快目的地永远只用 1× |
 | `shards` | 每条目 | 1 | 每目的地分片队列数（series 按标签哈希固定路由）；单分片同一时刻仅一个在途请求，排水吞吐 ≈ shards × batch.samples ÷ 单请求延迟；集群级目标（kubernetes/cAdvisor）或高延迟接收端配 4 |
 | `clock_check.*` | 顶层 | 同现值 | 全局时钟检查（enabled/threshold/interval/labels/relabel），语义见第 7 节 |
 | 其余字段 | 每条目 | 与现单目的地配置一致 | 每条目独立生效，语义与现状相同 |
 
-`queue.max_wait` 与 `queue.max_pending_samples` 分别界定拥塞目的地的时间与内存：`max_pending_samples` 决定可蓄积的样本量，`max_wait` 决定首个接纳后生产者为其余目的地继续等待的时间。无任何接纳时等待仅受抓取预算约束——单目的地拥塞即回归历史“等待至 scrape 超时”行为（v1.5.0 语义）；需要更激进的 fail-fast 时调小 `max_wait`。
+`queue.max_pending_samples` 是唯一的吸收预算：正常准入线 1×，慢模式（别处已有宿主）放开至 2×；慢线尽即显式弃置该目的地本条（fail fast），有宿主路径生产者零等待。全部目的地正常线满时背压节流，上限为本轮剩余预算。`queue.max_wait` 已移除（含该键的旧配置将加载失败，需删除该行）。
 
 ### 4.3 向后兼容
 
@@ -269,7 +256,7 @@ remote_write:
 2. 嵌套的 `clock_check` 提升为顶层键；顶层与嵌套同时存在时报错。
 3. 启动与 reload 时输出 deprecation 警告。
 
-新列表格式与 Prometheus 上游 `remote_write` 的数组形式一致。v1.4.1 曾将单目的地等待上限收紧为 1s；v1.5.0 并发扇出后语义更新：无接纳时等待回归抓取预算，首个接纳后其余等待受 `queue.max_wait` 封顶（RELEASE_NOTES.md 显式记录）。
+新列表格式与 Prometheus 上游 `remote_write` 的数组形式一致。v1.4.1 曾引入两阶段有界等待（`max_wait`），v1.5.0 定稿为水位带语义并移除该字段（有宿主立即弃、无宿主背压由轮预算界定；含 `queue.max_wait` 键的旧配置将加载失败，需删除该行）。
 
 ### 4.4 校验规则
 
@@ -285,31 +272,31 @@ remote_write:
 
 | 维度 | 语义 |
 | --- | --- |
-| 入队（队列有余量） | 非阻塞入队，微秒级返回（阶段一） |
-| 队列满且远端健康 | 有界等待（阶段二），上限 `queue.max_wait`；等待期内腾位即入队 |
-| 等待超限 | 该目的地样本按 `queue_full` 丢弃（fail fast），其余目的地不受影响 |
+| 入队（正常准入线 1× 有余量） | 非阻塞入队，微秒级返回 |
+| 正常线满且别处已有宿主 | 转入慢线（2×）重试一次；慢线尽立刻显式弃置：该目的地本条按 `queue_full` 计数（fail fast），无任何等待 |
+| 正常线满且全部目的地满（无宿主） | 背压：暂停流式解析，20ms 轮询任一腾位，上限本轮剩余预算；到点整轮丢弃（Rollback/scrape_rollback） |
 | 熔断器 | 连续 2 次 flush 失败打开，`TryAdd` 立即丢弃，按 `retry.probe_interval` 探测恢复；实例独立 |
 | 时钟门控 | 全局 `ClockMonitor` 单例，门控全部目的地（第 7 节）；门控关闭时 `TryAdd` 立即拒绝 |
 | 重试/超时/分批 | 每条目独立配置，语义与现状相同 |
 | 停机冲刷 | `flush_on_shutdown` 窗口内并行排空（见 8.1） |
 
-### 5.2 等待的作用域与界限
+### 5.2 丢弃的作用域与界限
 
-1. 阶段一零等待：健康目的地的入队时刻不受拥塞目的地影响（需求 2）。
-2. 拥塞目的地的单次等待 ≤ `queue.max_wait`。持续排水慢但仍在排的目的地在等待期内持续入队（"慢点跑"）；持续吞吐不足的目的地表现为周期性 `queue_full` 丢弃（"太慢即弃"）。
-3. flush 的总等待仍受 scrape 上下文界定：每个 series 的阶段二独立计预算，父上下文封顶总量，与现单目的地的全局界限一致。`max_wait` 保证单次等待上限与目的地间公平，不收紧 flush 总量。
-4. `Sink.Emit`（staleness 标记、up=0 健康样本）使用长生命周期的 pool ctx：现状下反压等待在该路径上无界；`max_wait` 将其一并封顶，修复既有隐患。
-
+1. 有宿主零等待：任一目的地在正常线接纳即有宿主，被拒目的地最多经一次慢线尝试（2×）后立即弃置；抓取 flush 路径在该情形下不存在任何入队等待（需求 2 的强形式——快目的地零减速）。
+2. 慢线吸收：队列是唯一吸收层，正常准入线 1×、慢模式（别处已有宿主）放开至 2×（chan 预建）；持续排水慢的目的地在慢线内持续收数（“慢点跑”），排水恢复后 worker 尽力排空、水位落回 1× 线下即恢复正常目的地。
+3. 慢线尽即弃：持续吞吐不足（慢线持续打满）的目的地表现为周期性 `queue_full` 丢弃（“太慢即弃”）；丢弃只作用于该目的地，不影响其余目的地；计数收敛：预算线拒收不计数（可重试），显式弃置（fanout 终局）为唯一 queue_full 计数点，门控拒收（熔断/时钟）就地计数。
+4. 无宿主背压：全部目的地正常线满时暂停流式解析等待任一腾位，上限为本轮剩余预算（scrape_timeout − 已耗时）；到点丢弃当轮（Rollback 计 scrape_rollback、up=0）。轮级 scrape_timeout 语义保留——抓取、解析与全部入队的总时长仍由 scrape ctx 界定。
+5. 无截止点守卫：`Sink.Emit`（up=0 健康样本）使用长生命周期的 pool ctx，无轮预算可言——该路径不走背压，直接逐目的地显式弃置，无界等待隐患消除（等待版语义曾在该路径依赖 max_wait 兜底）。
 ### 5.3 返回值与丢弃计数
 
-`Fanout.Add` 返回各目的地结果的逻辑与。丢弃计数收敛到 shard 单点：现状中 sink 的 flush（`appender.go`）与 shard 的 `add`（`shards.go`）对 `queue_full` 存在双重计数，本次改造一并修正——移除 sink 侧计数，保留 shard 侧计数（阶段二超限、上下文取消、停机）并携带 `destination` 标签。sink 对 `ClockLane` 返回 false 的样本级计数保留（lane 自身不计数）。
+`Fanout.Add` 返回各目的地结果的逻辑与。丢弃计数收敛到 shard 单点：现状中 sink 的 flush（`appender.go`）与 shard 的 `add`（`shards.go`）对 `queue_full` 存在双重计数，本次改造一并修正——移除 sink 侧计数，保留 shard 侧计数（双倍预算尽、门控拒绝、停机）并携带 `destination` 标签。sink 对 `ClockLane` 返回 false 的样本级计数保留（lane 自身不计数）。
 
 ## 6. 故障隔离分析
 
 | 故障模式 | 行为 | 抓取路径 |
 | --- | --- | --- |
 | 某目的地远端持续 5xx/网络错误 | 该目的地熔断打开（至多 2 个 flush 周期），fail-fast 丢弃自身数据；其余目的地照常收数 | 立即返回，不减速 |
-| 某目的地远端健康但排水慢 | 该目的地阶段一失败、阶段二有界等待（≤ `max_wait`），持续吞吐不足时周期性 `queue_full` 丢弃；其余目的地照常收数且入队零延误 | 减速受 scrape 超时界定（同现状） |
+| 某目的地远端健康但排水慢 | 该目的地慢线（2×）吸收，慢线尽即周期性 `queue_full` 显式弃置；其余目的地照常收数且入队零延误 | 快目的地零减速（有宿主路径） |
 | 全局时钟门控关闭（偏差超阈值，或连续 2 个探测周期全部失败） | 所有目的地拒绝入队并清空各自队列 | 立即返回（门控拒绝） |
 | 某目的地停机冲刷超时 | 该目的地自身队列剩余数据丢弃；其余目的地不受影响（并行冲刷） | 进程停机窗口界定 |
 
@@ -336,7 +323,7 @@ remote_write:
 
 内置作业维持唯一：target 标签与 relabel 规则取顶层 `clock_check` 配置；目的地之间不存在任何取值不对称。`/-/clock` 端点输出单条 `promwriter_clock_deviation_seconds`（最近一次成功读数的绝对值）；被探测的接收端与偏差方向记入日志（与现状一致）。时钟序列经旁路扇出送达全部目的地：每个目的地拥有独立的 `ClockLane`（独立 client、单次尝试、不经队列、不受门控）。门控关闭期间各目的地仍收到该序列，门控状态在任一端可观测。
 
-时钟旁路不使用两阶段扇出（lane 为同步发送，无队列概念）：时钟作业单次 flush 对 N 个目的地各执行一次同步发送，总时长受抓取上下文界定（scrape timeout ≤ interval）。目的地数量建议不超过 4，避免时钟旁路占用过多抓取预算。
+时钟旁路不经扇出合并（lane 为同步发送，无队列概念）：时钟作业单次 flush 对 N 个目的地各执行一次同步发送，总时长受抓取上下文界定（scrape timeout ≤ interval）。目的地数量建议不超过 4，避免时钟旁路占用过多抓取预算。
 
 ## 8. 停机与热加载
 
@@ -365,40 +352,40 @@ sender 域指标统一增加 `destination` 标签（取值为条目 `name`），
 
 scrape 域指标（`promwriter_scrape_duration_seconds{job}`、`promwriter_scrape_errors_total{job,reason}`）描述抓取行为，与目的地无关，不变更。
 
-建议新增辅助指标 `promwriter_egress_wait_seconds`（直方图，`destination` 标签）：记录阶段二每次有界等待的实际耗时，用于区分"等待后成功"（排水慢但健康）与"等待超限丢弃"（持续吞吐不足）。
+v1.5.0 定稿水位带：等待仅存在于无宿主背压路径且由轮预算（scrape_timeout 剩余）界定，等待类指标（v1.4.1 曾建议的 `promwriter_egress_wait_seconds`）不引入；排水慢与健康的目的地以 `promwriter_shard_queue_length`（水位）与 `queue_full`/`breaker_open`/`clock_skew` 计数区分。
 
 ## 10. 内存模型
 
 单目的地内存上界维持现有公式（解析窗口 + 队列 + 在途批）。多目的地下，队列与批缓冲随目的地数量线性增长：
 
 ```
-内存上界 ≈ 解析窗口 + Σᵢ (分片数ᵢ × queue.max_pending_samplesᵢ × 单样本内存
+内存上界 ≈ 解析窗口 + Σᵢ (分片数ᵢ × 2 × queue.max_pending_samplesᵢ × 单样本内存
          + 分片数ᵢ × (batch.samplesᵢ 或 batch.bytesᵢ 对应的批缓冲) + 在途批ᵢ)
 ```
 
-默认配置（每目的地 1 分片 × 10000 样本）下，每目的地队列预算约 1 万样本，其中 chan 槽位按预算预分配（~100B/槽）构成与负载无关的约 1MB 常驻地板，样本在途部分另按 ~200B/样本计。k8s 画像（shards: 4、max_pending_samples: 50000）下每目的地预算 20 万样本、地板约 20MB。D 个目的地的队列总量约为 D × 预算，配置目的地数量时按此预算评估。`queue.max_wait` 不增加内存上界（等待不蓄积样本，蓄积由 `max_pending_samples` 界定）。时钟检查为单实例，其探测 client 随目的地数量线性增长（每 client 一个 HTTP 连接配置，内存可忽略）。
+默认配置（每目的地 1 分片）下，chan 预建 2×max_pending=2 万槽位（~100B/槽）构成与负载无关的约 2MB 常驻地板；准入按水位带执行：正常线 1 万、慢模式至多 2 万，快目的地永远只用 1×，样本在途部分另按 ~200B/样本计。内存与排水速度、基数均无关（staleness 线性项已随 v1.5.0 移除）。
 
 ## 11. 实施计划
 
 | 阶段 | 内容 | 交付物 |
 | --- | --- | --- |
-| 1 | config 数组化：`RemoteWrite` 变为条目列表、旧映射兼容（含 `clock_check` 提升为顶层键）、`name` 与 `queue.max_wait` 字段、`clock_check` 顶层化、校验规则 | `internal/config`（remotewrite.go、load.go、inject.go） |
-| 2 | 两阶段扇出与有界等待：`shard.add` 提取 `tryAdd`（拥塞/不可重试二分）、`Fanout`（阶段一非阻塞 + 阶段二 `max_wait` 派生 ctx）、`buildPipeline` 构造 N 个 `Sender` 共享单实例 `ClockMonitor`、停机并行冲刷、`queue_full` 计数收敛 | `internal/sender`（shards.go、fanout.go）、`main.go`、`internal/sink/appender.go`（移除双重计数） |
-| 3 | 指标 destination 标签贯通与 `promwriter_egress_wait_seconds` | `internal/observation`、sender 域调用点 |
+| 1 | config 数组化：`RemoteWrite` 变为条目列表、旧映射兼容（含 `clock_check` 提升为顶层键）、`name` 字段、`clock_check` 顶层化、校验规则 | `internal/config`（remotewrite.go、load.go、inject.go） |
+| 2 | 扇出与队列：`shard.add` 提取 `tryAdd`、`Fanout` 非阻塞扇出、`buildPipeline` 构造 N 个 `Sender` 共享单实例 `ClockMonitor`、停机并行冲刷、`queue_full` 计数收敛 | `internal/sender`（shards.go、fanout.go）、`main.go`、`internal/sink/appender.go`（移除双重计数） |
+| 3 | 指标 destination 标签贯通 | `internal/observation`、sender 域调用点 |
 | 4 | 时钟检查轮询探测：`ClockMonitor` 持 N 个探测 client 轮转探测、单周期任一成功即有效、连续 2 个失败周期进入 UNKNOWN、`ClockLane` 扇出 | `internal/sender`（clock.go、lane.go）、`main.go` |
-| 5 | 文档与示例：README、design.md 第 4.7/9 节、promwriter_example.yml、RELEASE_NOTES（含 `max_wait` 语义收紧、`clock_check` 位置迁移与指标 schema 变更） | docs 与示例 |
+| 5 | 文档与示例：README、design.md 第 4.7/9 节、promwriter_example.yml、RELEASE_NOTES（含 `clock_check` 位置迁移与指标 schema 变更） | docs 与示例 |
 
-阶段 1–2 完成后即具备完整的多目的地高可用能力（时钟检查在阶段 4 前为单探测点：仅探测序号 0 条目的接收端、全局门控；该中间态在阶段 2 的提交说明中注明）。
+阶段 1–2 完成后即具备完整的多目的地高可用能力（时钟检查在阶段 4 前为单探测点中间态）。扇出语义的演进：v1.4.1 两阶段有界等待（max_wait 1s）→ 并发等待（无宿主随轮预算、首接纳后封顶）→ 纯非阻塞双倍队列（run14/15 实测：快目的地突发期丢 60-71%）→ v1.5.0 定稿水位带（有宿主立即弃、无宿主背压轮预算界定；max_wait 移除、egress_wait 不引入、fanout_concurrent.go 删除）。
 
 ## 12. 测试策略
 
-1. config 单测：列表与旧映射两种格式解析、`name` 缺省展开、`queue.max_wait` 默认值、嵌套 `clock_check` 的提升与冲突报错、校验规则的每一条错误分支（name 重复、url 重复、条目内出现 clock_check）。
-2. shard 单测：`tryAdd` 三种返回（余量入队 / 拥塞 / 熔断与时钟拒绝并计数）；阶段二等待期内腾位入队成功；等待超限按 `queue_full` 丢弃且计数一次。
-3. Fanout 单测：阶段一余量目的地入队时刻先于阶段二等待（用伪 Egress 断言调用序）；拥塞目的地超限不影响其余目的地；返回值为逻辑与。
+1. config 单测：列表与旧映射两种格式解析、`name` 缺省展开、嵌套 `clock_check` 的提升与冲突报错、校验规则的每一条错误分支（name 重复、url 重复、条目内出现 clock_check）。
+2. shard 单测：tryAdd/tryAddSlow 双值语义（(accepted, gateClosed)：正常线/慢线入队；预算拒不计数可重试；门控拒收就地计数终局）；hasRoom 探测不计数；drop(series) 为 queue_full 唯一计数点；chan 容量为 2×max_pending_samples 预建、正常准入线为 1×。
+3. Fanout 单测：阶段一每目的地恰一次 TryAdd；有宿主被拒者恰一次慢线重试、仍拒显式弃置恰一次计数；无宿主背压到腾位恢复/到点全弃置；无截止点 ctx 立即弃置零等待；门控拒收不再重试不重复计数；返回值为逻辑与。
 4. ClockMonitor 单测：轮询探测（A 失败 B 成功 → 门控开、偏差取 B 读数；连续 2 个周期全部失败 → 门控关）；轮转起点逐周期移动；探测使用各条目认证。
 5. e2e 双接收端：A 端点持续 5xx 时 B 端点持续收到全量数据（高可用验证）；A 端点健康但排水受限时 B 端点数据完整且入队零延误；单接收端时钟注入偏差时全局门控关闭并在恢复后重开。
-6. 计数一致性测试：`queue_full` 仅在 shard 侧计数一次（修复双重计数）。
-7. Emit 路径测试：pool ctx 下拥塞目的地的等待以 `max_wait` 为界。
+6. 计数一致性测试：queue_full 仅经 fanout 终局显式弃置计数（每目的地恰一次）；门控拒收（breaker_open/clock_skew）就地计数终局；预算线拒收（可重试）不计数。
+7. Emit 路径测试：pool ctx（无 deadline）下无宿主不走背压，立即逐目的地显式弃置（无界等待隐患消除）。
 8. 停机测试：多目的地并行冲刷、单个目的地超时不拖累其它目的地。
 
 ## 13. 风险与取舍
@@ -406,8 +393,8 @@ scrape 域指标（`promwriter_scrape_duration_seconds{job}`、`promwriter_scrap
 | 风险 | 影响 | 处置 |
 | --- | --- | --- |
 | 指标 schema 变更（新增 `destination` 标签） | 既有 dashboard 与告警规则失效 | RELEASE_NOTES 记录；提供指标 relabel 迁移示例 |
-| `max_wait` 收紧单目的地等待上限（scrape 超时 → 1s） | 拥塞期丢弃量上升 | 设计取向（"太慢即弃"）；旧行为可经配置恢复；`promwriter_egress_wait_seconds` 区分排水慢与吞吐不足 |
-| flush 总等待仍受 scrape 超时界定 | 拥塞目的地使抓取减速（同现状） | 5.2 第 3 条如实记录；单次等待与目的地公平由 `max_wait` 保证 |
+| v1.5.0 定稿水位带（有宿主路径移除入队等待） | 拥塞期丢弃量相对等待版上升（慢线 2× 预算先行吸收） | 设计取向（“太慢即弃”且不拖慢抓取）；无宿主路径保留轮预算背压；等待版语义见 v1.4.1/并发版历史提交 |
+| 慢线尽的目的地立即显式弃置 | 该目的地拥塞期数据缺口 | `queue_full` 计数可观测；预算可按目的地调大（正常线 max_pending_samples，慢线为其两倍） |
 | 远端时钟一致性假设被破坏（个别接收端时钟偏移） | 全局门控按该读数关闭，健康目的地一并停发 | 7.2 节论证的显式取舍；偏差经 `promwriter_clock_deviation_seconds` 与日志可观测；必要时可关闭 `clock_check` |
-| 队列内存随目的地数量线性增长 | D 个目的地 ≈ D × 20 万样本（默认值） | 第 10 节公式约束；建议目的地数量 ≤ 4 |
+| 队列内存随目的地数量线性增长 | D 个目的地 ≈ D × 分片数 × 2×max_pending 样本槽位（默认每目的地 2 万） | 第 10 节公式约束；建议目的地数量 ≤ 4 |
 | 持续故障目的地 | 该目的地数据持续丢弃 | 熔断 fail-fast 保证内存不积累，语义与现状一致 |
