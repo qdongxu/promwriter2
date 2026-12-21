@@ -186,7 +186,7 @@ remote_write:
 
     # ---- 第二目的地（高可用示例：任一目的地故障不影响其余）----
     # 每个条目独立拥有队列/熔断/认证/批参数；扇出时健康目的地零延误入队，
-    # 拥塞目的地最多等待 queue.max_wait 后按 queue_full 丢弃（仅该目的地）。
+    # 拥塞目的地：无任何接纳时等待受抓取超时约束；首个目的地接纳后最多再等 queue.max_wait 即按 queue_full 丢弃（仅该目的地）。
     # - name: backup
     #   url: http://prom-backup:9090/api/v1/write
     #   queue:
@@ -209,7 +209,7 @@ remote_write:
     #                            # 上限 ≈ shards × 预算 × ~200B。
     #                            # kube-state-metrics 级深突发（单轮 20-30MB）
     #                            # 需按下方 k8s 画像整体调高。
-    #   max_wait: 1s             # 扇出对拥塞目的地的等待上界（默认 1s）：
+    #   max_wait: 1s             # 首个接纳后对拥塞目的地的等待上界（默认 1s）：
     #                            # 超过即按 queue_full 丢弃该目的地本轮样本。
     #                            # 需要旧版"等至抓取超时"的背压行为时调大。
     #                            # 多目的地时内存上界 = Σ 各条目分项之和
@@ -300,7 +300,7 @@ remote_write:
 #                    其余目的地正常收数
 #   突发抓取       → 队列吸收（max_pending_samples）；远端追不上时背压，
 #                    抓取放慢（scrape_duration 变长）而不是丢数据；多目的
-#                    地时仅拥塞目的地最多等 queue.max_wait 即丢弃，
+#                    地时首个接纳后其余拥塞目的地最多等 queue.max_wait 即丢弃，
 #                    健康目的地零延误
 #   推送持续失败   → 熔断打开（promwriter_shard_breaker_open{destination,shard}=1）：
 #                    不再积压，清空队列快速丢弃（fail fast），每
@@ -316,7 +316,7 @@ remote_write:
 #                    重新发送（以测量代替固定 start_delay 等待，门控期间
 #                    抓取照常运行）
 #   丢弃计数       → promwriter_dropped_samples_total{destination,reason=...}
-#                    reason ∈ {queue_full（拥塞等待超过 queue.max_wait，或
+#                    reason ∈ {queue_full（首个接纳后拥塞等待超过 queue.max_wait，或
 #                    背压等到放弃：抓取超时/停机）, breaker_open, clock_skew,
 #                    non_retryable, out_of_order, duplicate, retries_exhausted,
 #                    scrape_rollback}

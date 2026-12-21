@@ -130,37 +130,6 @@ func TestFanoutHealthyDestinationZeroDelay(t *testing.T) {
 	}
 }
 
-func TestFanoutBoundedWaitDeadline(t *testing.T) {
-	// The phase-two wait gets its own max_wait budget, capped by the
-	// parent context deadline when that is earlier.
-	congested := &fakeEgress{tryRets: [][2]bool{{false, true}}, addRet: true}
-	f := &Fanout{dests: []*destState{fakeDest(congested, 50*time.Millisecond)}}
-
-	start := time.Now()
-	f.Add(context.Background(), seriesOf("m", parser.Sample{Value: 1, Timestamp: 1}))
-	if len(congested.addDeads) != 1 {
-		t.Fatalf("Add calls recorded = %d, want 1", len(congested.addDeads))
-	}
-	d := congested.addDeads[0]
-	if lead := d.Sub(start); lead > 60*time.Millisecond || lead <= 0 {
-		t.Errorf("derived deadline = %v ahead of start, want ~50ms", lead)
-	}
-
-	// Parent deadline earlier than max_wait: the derived ctx must not
-	// outlive the parent.
-	congested2 := &fakeEgress{tryRets: [][2]bool{{false, true}}, addRet: true}
-	f2 := &Fanout{dests: []*destState{fakeDest(congested2, 5*time.Second)}}
-	pctx, pcancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
-	defer pcancel()
-	f2.Add(pctx, seriesOf("m", parser.Sample{Value: 1, Timestamp: 1}))
-	if len(congested2.addDeads) != 1 {
-		t.Fatalf("Add calls recorded = %d, want 1", len(congested2.addDeads))
-	}
-	if d := congested2.addDeads[0]; d.Sub(time.Now()) > 30*time.Millisecond {
-		t.Errorf("derived deadline %v exceeds the parent ctx budget", d)
-	}
-}
-
 func TestFanoutCloseFansOut(t *testing.T) {
 	a := &fakeEgress{}
 	b := &fakeEgress{}
