@@ -115,9 +115,9 @@ func TestGenCacheEviction(t *testing.T) {
 }
 
 func TestGenCacheSnapshotCopyOnWrite(t *testing.T) {
-	// A snapshot holds a stable view: a later merge never mutates the
-	// snapshot's slices, and a merge after a snapshot replaces (not
-	// concatenates) the already-sent samples, so nothing is resent.
+	// A snapshot holds a stable view and empties the cache: a later merge
+	// never mutates the snapshot's slices, it builds a new entry, and the
+	// next snapshot returns only the newly merged data (no resend).
 	m := newTestMetrics()
 	dm := destMetrics(m)
 	c := newGenCache(100)
@@ -127,6 +127,9 @@ func TestGenCacheSnapshotCopyOnWrite(t *testing.T) {
 	if len(snap[0].Samples) != 1 {
 		t.Fatalf("snapshot samples = %d, want 1", len(snap[0].Samples))
 	}
+	if got := c.size(); got != 0 {
+		t.Fatalf("size after snapshot = %d, want 0 (a snapshot removes what it returns)", got)
+	}
 
 	c.merge([]parser.Series{stamped("m", 100, smpl(2, 2))}, dm)
 	if len(snap[0].Samples) != 1 {
@@ -134,19 +137,19 @@ func TestGenCacheSnapshotCopyOnWrite(t *testing.T) {
 	}
 	next := c.snapshotDirty()
 	if len(next) != 1 || len(next[0].Samples) != 1 || next[0].Samples[0].Value != 2 {
-		t.Fatalf("next snapshot = %+v, want only the unsent sample (no resend)", next)
+		t.Fatalf("next snapshot = %+v, want only the newly merged sample", next)
 	}
 }
 
 func TestGenCacheClearCountsAndResets(t *testing.T) {
 	// clear discards the unsent data under one reason and resets the
-	// cache; sent (clean) entries count nothing.
+	// cache; only what is in flight counts.
 	m := newTestMetrics()
 	dm := destMetrics(m)
 	c := newGenCache(100)
 
 	c.merge([]parser.Series{stamped("a", 100, smpl(1, 1)), stamped("b", 100, smpl(2, 2))}, dm)
-	c.snapshotDirty() // a and b are sent
+	c.snapshotDirty() // a and b left with the snapshot
 	c.merge([]parser.Series{stamped("c", 200, smpl(3, 3))}, dm)
 
 	c.clear("breaker_open", dm)

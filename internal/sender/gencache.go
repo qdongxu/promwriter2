@@ -26,7 +26,10 @@ type genEntry struct {
 // unsent part counts as superseded); an equal generation appends; a new
 // series beyond the cap evicts the least-recently-scraped entry
 // (series_overflow). The merge of one batch is atomic under the mutex, so
-// a snapshot never observes a partially merged scrape round.
+// a snapshot never observes a partially merged scrape round. Residency is
+// in-flight only: a snapshot removes what it returns, so between flush
+// cycles the cache holds at most the unsent generations of the current
+// round, and steady-state memory is independent of series cardinality.
 type genCache struct {
 	mu      sync.Mutex
 	byName  map[string]map[uint64][]*genEntry
@@ -83,9 +86,10 @@ func (c *genCache) mergeInto(e *genEntry, s parser.Series, dm *observation.DestM
 		if e.dirty {
 			e.series = concatSeries(e.series, s)
 		} else {
-			// The cached generation was already sent; only the new
-			// samples are pending. Replace instead of concatenating,
-			// or the next snapshot would resend the sent samples.
+			// Defensive: snapshots remove entries, so a clean entry
+			// is never observed here. If it ever is, replace instead
+			// of concatenating, or the next snapshot would resend the
+			// sent samples.
 			e.series = s
 		}
 		e.dirty = true
@@ -134,22 +138,34 @@ func (c *genCache) evictOldest(dm *observation.DestMetrics) {
 	c.nSeries--
 }
 
-// snapshotDirty returns the unsent series and marks them sent. Entries stay
-// cached (the latest generation) until overwritten; only dirty data would
-// ever be sent again.
+// snapshotDirty returns the unsent series and removes their entries: the
+// cache holds nothing beyond what is in flight, so steady-state residency
+// is one flush cycle of dirty data, independent of the series
+// cardinality. Copy-on-write keeps the returned slices stable: merges
+// after the snapshot build new entries and never mutate old ones.
 func (c *genCache) snapshotDirty() []parser.Series {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	var out []parser.Series
-	for _, bucket := range c.byName {
-		for _, chain := range bucket {
+	for name, bucket := range c.byName {
+		for h, chain := range bucket {
+			kept := chain[:0]
 			for _, e := range chain {
 				if !e.dirty {
+					kept = append(kept, e)
 					continue
 				}
 				out = append(out, e.series)
-				e.dirty = false
+				c.nSeries--
 			}
+			if len(kept) == 0 {
+				delete(bucket, h)
+			} else {
+				bucket[h] = kept
+			}
+		}
+		if len(bucket) == 0 {
+			delete(c.byName, name)
 		}
 	}
 	return out

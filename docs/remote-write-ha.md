@@ -2,7 +2,7 @@
 
 ## 1. 定义与范围
 
-本文档定义 remote_write 段的数组化改造：支持配置多个远端写入目的地，各目的地独立接收全量抓取数据。发送语义为"快者优先、非阻塞合并、代覆盖丢旧保新"：生产者（抓取循环）永不等待任何目的地；慢而健康的目的地始终持有最新一代数据并按自身节奏发送，滞留旧代由下一轮抓取覆盖丢弃；内存按 series 基数封顶，与积压深度、接收端抖动时长解耦。时钟检查为全局单例，轮询探测各接收端。改造目的为高可用：至少一个目的地正常工作即视为数据链路正常。
+本文档定义 remote_write 段的数组化改造：支持配置多个远端写入目的地，各目的地独立接收全量抓取数据。发送语义为"快者优先、非阻塞合并、代覆盖丢旧保新"：生产者（抓取循环）永不等待任何目的地；慢而健康的目的地始终持有最新一代数据并按自身节奏发送，滞留旧代由下一轮抓取覆盖丢弃；缓存快照即清理，稳态内存为在途数据（与 series 总基数解耦），慢排水期至多驻留一代（受 `max_series` 封顶），与积压深度、接收端抖动时长解耦。时钟检查为全局单例，轮询探测各接收端。改造目的为高可用：至少一个目的地正常工作即视为数据链路正常。
 
 本文档覆盖配置格式、运行时语义、故障隔离分析、时钟检查设计、指标变更、停机与热加载、内存模型与实施记录。不涉及 RW1 降级（promwriter 为 RW2-only，维持不变）。
 
@@ -63,7 +63,7 @@
 | chan 按预算预分配槽位 | 构成与负载无关的每分片常驻内存地板（shards × max_pending_samples × ~100B） |
 | 队列满时整轮丢弃 | 深积压下丢弃单位是到达时刻的新数据，接收端恢复后需要等待新一轮抓取才能重新获得数据 |
 
-代缓存设计（第 3 节）以覆盖语义替代等待语义：慢而健康的目的地不需要等待（新数据直接覆盖旧数据），内存不需要预分配（按基数按需增长），丢弃的永远是旧代。`max_wait` 与 `max_pending_samples` 保留于配置 schema 但已弃用（见 4.2）。
+代缓存设计（第 3 节）以覆盖语义替代等待语义：慢而健康的目的地不需要等待（新数据直接覆盖旧数据），缓存按需增长且**快照即清理**（驻留仅为在途数据，与 series 基数解耦），丢弃的永远是旧代。`max_wait` 与 `max_pending_samples` 保留于配置 schema 但已弃用（见 4.2）。
 
 ## 3. 总体方案：单阶段非阻塞扇出 + 代缓存 + 目的地独立
 
@@ -105,21 +105,21 @@ func (f *Fanout) Add(ctx context.Context, series []parser.Series) bool {
 
 ### 3.1 代缓存语义
 
-分片队列重构为**代缓存**（`internal/sender/gencache.go`）：以 `__name__` 为一级桶，桶内按 labels 哈希建链、以 `labels.Equal` 精确匹配，每条 entry 缓存一个 series 的最新一代（`ScrapeTS` 为抓取轮次标识）。合并规则：
+分片队列重构为**代缓存**（`internal/sender/gencache.go`）：以 `__name__` 为一级桶，桶内按 labels 哈希建链、以 `labels.Equal` 精确匹配，每条 entry 承载一个 series 的未发送数据（`ScrapeTS` 为抓取轮次标识）。合并规则：
 
 | 到达数据与缓存 entry 的关系 | 行为 | 计数 |
 | --- | --- | --- |
 | 同 series、新轮次（`ScrapeTS` 更大） | 覆盖旧代，缓存新代 | 旧代未发送部分计 `superseded` |
 | 同 series、同轮次（水位线中途分块、同轮多样本） | 追加合并（copy-on-write 拼接） | 无 |
 | 同 series、旧轮次到达 | 丢弃到达数据 | 计 `superseded` |
-| 新 series 且基数达到 `queue.max_series` | 逐出最老一代 entry 后插入 | 被逐出且未发送部分计 `series_overflow` |
+| 新 series 且单轮在途条目数达到 `queue.max_series` | 逐出最老一代 entry 后插入 | 被逐出且未发送部分计 `series_overflow` |
 | 熔断打开 / 时钟门控关闭 | 合并入口直接拒绝 | 计 `breaker_open` / `clock_skew` |
 
 三项关键性质：
 
 1. **批原子性**：sink 的 flush 将整轮微批作为一次 `Egress.Add` 提交；单分片（默认 `shards: 1`）时整批在一把锁内合并，快照永远观察不到半合并状态，同一轮数据的直方图组分块不会交错。
 2. **覆盖单位是完整 labels**：`__name__` 仅作分桶容器；不同 target 的同名 series 因 labels 不同互不清除。
-3. **内存上界与抖动时长解耦**：缓存驻留量 = min(series 基数, `shards × max_series`)，每 entry 约 250B；接收端无论多慢，滞留量恒为一代理。
+3. **快照即清理，驻留与基数解耦**：快照（flush tick）返回脏条目的同时将其删除，正常路径稳态驻留 ≈ 一个 flush 周期的到达量（趋近 0），慢排水期至多滞留一代（每 entry 约 250B，受 `max_series` 封顶）；接收端无论多慢，滞留量不随 series 基数线性增长。
 
 `Sink.Emit`（staleness 标记、up=0 健康样本）同样经扇出合并，样本自身时间戳作为代标识。时钟旁路（内置 promwriter-clock 作业的出口）不使用扇出合并：各目的地的 `ClockLane` 为同步发送（第 7.3 节）。
 
@@ -168,7 +168,7 @@ func (f *Fanout) Add(ctx context.Context, series []parser.Series) bool {
 | ③ Appender | sink | 每次抓取一个 | 攒批并触发 flush；staleness 标记经 Emit 直通 | Rollback 时丢尾部计 scrape_rollback |
 | ④ Fanout | sink 的 Egress 边界 | 调用方（抓取 flush）goroutine | 单阶段扇出：每目的地一次整批原子合并 | 零等待（合并微秒级）；拒绝/覆盖/逐出按目的地计数 |
 | ⑤ shard 路由 | 目的地 sender | 每 shard 一个 goroutine | Labels.Hash() % Shards 定向，同 label 恒入同分片（保序） | 无 |
-| ⑥ 分片代缓存 | 目的地 sender | 互斥锁保护的 map 结构 | 每 series 缓存最新一代；基数封顶 `max_series` | 新代覆盖旧代计 superseded；超界逐出最老计 series_overflow |
+| ⑥ 分片代缓存 | 目的地 sender | 互斥锁保护的 map 结构 | 仅脏条目驻留（快照即清理：flush tick 取走即删）；单轮在途条目数封顶 `max_series` | 新代覆盖旧代计 superseded；超界逐出最老计 series_overflow |
 | ⑦ Batcher | 目的地 sender | shard goroutine | 按样本数/字节数/tick 攒批，snappy+RW2 编码 | 无 |
 | ⑧ 发送前检查 | 目的地 sender | shard goroutine | 读熔断器状态与全局时钟门控（原子读，无阻塞） | 熔断开丢 breaker_open（清空缓存）；门控关丢 clock_skew |
 | ⑨ Client | 目的地 sender | shard goroutine 同步调用 | 认证（四选一）、重试退避、HTTP 发送 | 连续 2 次发送失败 → 熔断开；重试耗尽丢 retries_exhausted |
@@ -269,7 +269,7 @@ remote_write:
 | 字段 | 位置 | 默认值 | 语义 |
 | --- | --- | --- | --- |
 | `name` | 每条目 | `rw-<序号>` | 目的地标识，用于指标 `destination` 标签、日志与告警 |
-| `queue.max_series` | 每条目 | 100000/分片 | 每分片代缓存条目上限（~250B/条，按需增长，无预分配地板）；新 series 超界逐出最老一代（计 `series_overflow`）；应设高于预期单分片 series 基数 |
+| `queue.max_series` | 每条目 | 100000/分片 | 每分片单轮在途条目上限（快照即清理：正常路径稳态 ≈ 0，慢排水期至多滞留一代，~250B/条，受此值封顶）；逐出计 `series_overflow`；应设高于单目标单轮 series 数 |
 | `queue.max_pending_samples` | 每条目 | — | 弃用：加载时映射为 `max_series`（一轮一 series 一样本，量级相当）并输出告警；自身不再有效 |
 | `queue.max_wait` | 每条目 | — | 弃用：无操作（合并永不阻塞，不存在等待）；保留于 schema 使旧配置可加载；设置时输出告警 |
 | `shards` | 每条目 | 1 | 每目的地分片数（series 按标签哈希固定路由）；单分片时整轮微批在一把锁内原子合并；集群级目标或高延迟接收端配 4 |
@@ -302,7 +302,7 @@ remote_write:
 | --- | --- |
 | 合并（门控开放） | 非阻塞整批原子合并，微秒级返回；同 series 新轮次覆盖旧轮次 |
 | 慢而健康（排水低于输入速率） | 缓存恒持最新一代；每次 flush 发送快照时刻的最新数据；滞留旧代每轮被覆盖，计 `superseded` |
-| 基数超界（新 series 超过 `max_series`） | 逐出最老一代 entry，未发送部分计 `series_overflow` |
+| 单轮在途超界（一轮内 series 数超过 `max_series`） | 逐出最老一代 entry，未发送部分计 `series_overflow` |
 | 熔断器 | 连续 2 次 flush 失败打开，合并入口立即拒绝（`breaker_open`），打开时清空缓存，每 `retry.probe_interval` 以空请求探测恢复；实例独立 |
 | 时钟门控 | 全局 `ClockMonitor` 单例，门控全部目的地（第 7 节）；门控关闭时合并入口立即拒绝（`clock_skew`），分片 tick 上清空缓存 |
 | 重试/超时/分批 | 每条目独立配置，语义与现状相同 |
@@ -374,25 +374,25 @@ sender 域指标统一增加 `destination` 标签（取值为条目 `name`），
 | `promwriter_sent_bytes_total` | 无 | `destination` |
 | `promwriter_sent_requests_total` | 无 | `destination` |
 | `promwriter_shard_queue_length` | `shard` | `destination`, `shard`（语义：缓存中未发送的代样本数） |
-| `promwriter_shard_cache_series` | — | `destination`, `shard`（新增：缓存条目数，即按代驻留的 series 数） |
+| `promwriter_shard_cache_series` | — | `destination`, `shard`（新增：在途条目数，即快照取走前未发送的 series 数；快照即清理，正常路径稳态趋近 0） |
 | `promwriter_shard_breaker_open` | `shard` | `destination`, `shard` |
 | `promwriter_flush_duration_seconds` | 无 | `destination` |
 | `promwriter_clock_deviation_seconds` | 无 | 不变（全局单序列） |
 
 scrape 域指标（`promwriter_scrape_duration_seconds{job}`、`promwriter_scrape_errors_total{job,reason}`）描述抓取行为，与目的地无关，不变更。
 
-辅助指标 `promwriter_egress_wait_seconds`（直方图，`destination` 标签）：记录扇出对该目的地执行代缓存合并的耗时。合并为微秒级操作，该值持续增长标示基数逼近 `max_series`（逐出扫描变频繁）或分片锁竞争，用于容量判定。
+辅助指标 `promwriter_egress_wait_seconds`（直方图，`destination` 标签）：记录扇出对该目的地执行代缓存合并的耗时。合并为微秒级操作，该值持续增长标示单轮在途条目数逼近 `max_series`（逐出扫描变频繁）或分片锁竞争，用于容量判定。
 
 ## 10. 内存模型
 
-单目的地内存上界维持现有公式的前半（解析窗口 + 微批），发送侧驻留从预分配队列地板改为按需的代缓存：
+单目的地内存上界维持现有公式的前半（解析窗口 + 微批），发送侧驻留从预分配队列地板改为**仅在途的代缓存**（快照即清理）：
 
 ```
-内存上界 ≈ 解析窗口 + Σᵢ (分片数ᵢ × min(series 基数ᵢ, max_seriesᵢ) × ~250B
+内存上界 ≈ 解析窗口 + Σᵢ (分片数ᵢ × min(单轮 series 数ᵢ, max_seriesᵢ) × ~250B
          + 分片数ᵢ × (batch.samplesᵢ 或 batch.bytesᵢ 对应的批缓冲) + 在途批ᵢ)
 ```
 
-默认配置（每目的地 1 分片 × `max_series` 100000）下，代缓存上界约 25MB/目的地，但该上界仅由实际 series 基数触发：基数 5 千的负载实际驻留约 1.2MB，无预分配地板（与 v1.4.1 的 chan 槽位地板 ~1MB 相比，空载为零、满载相当）。k8s 画像（shards: 4、max_series: 500000）下每目的地上界 125MB 按需。D 个目的地的总量约为 D × 各自基数实际值。时钟检查为单实例，其探测 client 随目的地数量线性增长（每 client 一个 HTTP 连接配置，内存可忽略）。
+正常路径（排水正常）：flush tick 取走即删，稳态驻留 ≈ 一个 flush 周期内的到达量，趋近 0，与 series 基数无关。慢排水/故障期：至多滞留一代（单轮 series 数 × ~250B，受 `max_series` 封顶；默认 100000/分片 ≈ 25MB 上界）。D 个目的地的滞留上界约为 D × 各自单轮大小；无预分配地板，空载为零。随 series 基数线性增长的常驻项仅剩 sink 侧 staleness tracker（每目标每 series 约 0.4KB，staleness diff 功能必需）。k8s 画像（shards: 4、max_series: 500000）下慢排水期每目的地上界 125MB。时钟检查为单实例，其探测 client 随目的地数量线性增长（每 client 一个 HTTP 连接配置，内存可忽略）。
 
 ## 11. 实施记录
 
@@ -410,8 +410,8 @@ scrape 域指标（`promwriter_scrape_duration_seconds{job}`、`promwriter_scrap
 ## 12. 测试策略
 
 1. config 单测：列表与旧映射两种格式解析、`name` 缺省展开、`queue.max_series` 默认值、`max_pending_samples`/`max_wait` 弃用告警、嵌套 `clock_check` 的提升与冲突报错、校验规则的每一条错误分支（name 重复、url 重复、条目内出现 clock_check、max_series 下限）。
-2. gencache 单测：同代追加（水位分块自愈）、新代覆盖计 superseded、旧代到达计 superseded、基数超界逐出最老计 series_overflow、快照 copy-on-write（快照持有引用时合并继续、已发送代不重发）、clear 只计未发送部分。
-3. shard 单测：门控拒绝（熔断打开 / 时钟门控关闭，按批计数且仅计一次）；基数封顶与 gauge（`promwriter_shard_queue_length` 为未发送样本数、`promwriter_shard_cache_series` 为条目数）。
+2. gencache 单测：同代追加（水位分块自愈）、新代覆盖计 superseded、旧代到达计 superseded、单轮超界逐出最老计 series_overflow、快照即清理与 copy-on-write（快照删除条目、返回引用稳定、后续合并不重发已发送代）、clear 只计未发送部分。
+3. shard 单测：门控拒绝（熔断打开 / 时钟门控关闭，按批计数且仅计一次）；单轮封顶与 gauge（`promwriter_shard_queue_length` 为未发送样本数、`promwriter_shard_cache_series` 为在途条目数）。
 4. Fanout 单测：每目的地恰好一次 TryAddBatch（调用序断言）；返回值为逻辑与；接收端持续 5xx 的目的地的熔断不影响其余目的地收数。
 5. ClockMonitor 单测：轮询探测（A 失败 B 成功 → 门控开、偏差取 B 读数；连续 2 个周期全部失败 → 门控关）；轮转起点逐周期移动；探测使用各条目认证。
 6. e2e 双接收端：A 端点持续 5xx 时 B 端点持续收到全量数据（高可用验证）；A 端点健康但每个请求耗时数百毫秒时 B 端点数据完整且合并零延误；一个 flush 周期内连续多轮同 series 时 A 端点仅收到最新代（丢旧保新）；单接收端时钟注入偏差时全局门控关闭并在恢复后重开。
@@ -427,5 +427,5 @@ scrape 域指标（`promwriter_scrape_duration_seconds{job}`、`promwriter_scrap
 | 单轮 series 基数超过 max_series | 同轮到达的 series 无新旧之分，逐出 victim 不确定 | `series_overflow` 计数可观测；max_series 应设高于预期基数（默认 100000） |
 | 覆盖单位依赖 labels 精确相等 | relabel 输出的微小标签差异会使覆盖失效、基数增长 | 与抓取侧 series 身份定义一致（hash + labels.Equal），基数经 `promwriter_shard_cache_series` 可观测 |
 | 远端时钟一致性假设被破坏（个别接收端时钟偏移） | 全局门控按该读数关闭，健康目的地一并停发 | 7.2 节论证的显式取舍；偏差经 `promwriter_clock_deviation_seconds` 与日志可观测；必要时可关闭 `clock_check` |
-| 缓存内存随目的地数量线性增长 | D 个目的地 ≈ D × 基数 × 250B（按需） | 第 10 节公式约束；建议目的地数量 ≤ 4 |
+| 缓存内存随目的地数量线性增长 | D 个目的地 ≈ D × 单轮 series 数 × 250B（仅慢排水/故障期驻留；正常路径趋近 0） | 第 10 节公式约束；建议目的地数量 ≤ 4 |
 | 持续故障目的地 | 该目的地数据持续丢弃 | 熔断 fail-fast 保证内存不积累，语义与现状一致 |

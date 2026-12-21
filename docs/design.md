@@ -173,10 +173,10 @@ socket ──► gzip.Reader/zstd.Decoder ──► bufio 窗口(256KB) ──�
 ### 4.7 internal/sender —— RW2 发送端（内建，无降级）
 
 - **多目的地扇出（`fanout.go`，sink 的出口边界）**：`remote_write` 为目的地列表（D 个），每个目的地独立拥有整套发送设施——`Sender`（shard 代缓存、熔断器、Client、认证、Batcher 全部独立，互不影响），不存在主次。sink 将 flush 出的整批 series 交给 `Fanout`，扇出为**单阶段非阻塞合并**：对每个目的地调用 `TryAddBatch`——整批在该目的地的 shard 锁内原子合并进代缓存（同 series 新抓取轮次覆盖旧轮次，见下），生产者永不等待。健康目的地零延误（快者优先）；慢目的地不再拖慢任何生产者（无界等待被整体废除），其滞留旧代由下一轮抓取覆盖丢弃（计 `superseded`）；门控关闭的目的地（熔断打开/时钟 BAD）立即拒收。`Fanout.Add` 返回值为各目的地的逻辑与。目的地的内存、丢弃、熔断、耗时全部按 `destination` 标签分维度可观测。目的地数量建议 ≤4（时钟旁路的同步扇出占抓取预算，见下）。
-- `shards.go` + `gencache.go`：每目的地 N 个 shard（`shards`，默认 1），每个为**代缓存 + 单 worker 串行发送**。分片函数为 `fnv64(最终 labels) % N`——同一 series 恒定映射到同一 shard，series 内样本顺序由此保证（规范要求），不同 series 并行；默认 1 时整批在一个锁内合并，抓取轮次原子性成立。每个 shard 同一时刻仅一个在途请求，排水吞吐 ≈ `shards × batch.samples ÷ 单请求延迟`；集群级目标（kubernetes/cAdvisor）或高延迟接收端应配 4。代缓存以 `__name__` 为桶、桶内 labels hash 链 + `labels.Equal` 精确匹配（hash 冲突安全；覆盖单位为完整 label 集，跨 target 同名序列互不干扰），每条目持有该 series 最新一轮抓取的样本，预算按**条目数**计（`queue.max_series`，默认每 shard 100000，条目按需分配——非常驻地板，上界 ≈ 基数 × ~250B）。
+- `shards.go` + `gencache.go`：每目的地 N 个 shard（`shards`，默认 1），每个为**代缓存 + 单 worker 串行发送**。分片函数为 `fnv64(最终 labels) % N`——同一 series 恒定映射到同一 shard，series 内样本顺序由此保证（规范要求），不同 series 并行；默认 1 时整批在一个锁内合并，抓取轮次原子性成立。每个 shard 同一时刻仅一个在途请求，排水吞吐 ≈ `shards × batch.samples ÷ 单请求延迟`；集群级目标（kubernetes/cAdvisor）或高延迟接收端应配 4。代缓存以 `__name__` 为桶、桶内 labels hash 链 + `labels.Equal` 精确匹配（hash 冲突安全；覆盖单位为完整 label 集，跨 target 同名序列互不干扰），每条目持有该 series 最新一轮抓取的样本。快照即清理：flush tick 的 `snapshotDirty` 在取走脏条目的同时将其删除，缓存不留已发送内容——稳态驻留仅为在途脏数据（自上次 flush tick 以来的到达量，与 series 总基数解耦）；慢排水/故障期驻留至多一代（一轮抓取的条目数）。预算按**条目数**计（`queue.max_series`，默认每 shard 100000），界的是单轮在途条目上限（同轮基数超过预算时逐出，见下），条目按需分配、无预分配地板。
 - **代覆盖语义（慢目的地与抖动二分）**：抓取侧解析入缓存为微秒级，目的地发送为数十至数百毫秒级——发送端抖动时按抓取轮次定代处理：
   - **正常突发（远端健康、排水临时慢）→ 覆盖旧代，不丢新代**：同一 series 的新轮次（ScrapeTS 更大）整条覆盖旧条目，未发送部分计 `superseded`——丢旧保新，慢目的地永远持有最新一轮。同轮内到达（水位线分块、同批多样本）按同代合并追加；抖动短于抓取周期的场景零丢弃。快/慢判定隐式自动化为"能否在一个抓取周期内消化当前代"。
-  - **基数超界（新 series 超出 `max_series`）→ 逐出最老**：逐出最小 ScrapeTS 的条目，未发送部分计 `series_overflow`。
+  - **单轮在途超界（一轮内 series 数超出 `max_series`）→ 逐出最老**：逐出最小 ScrapeTS 的条目，未发送部分计 `series_overflow`。
   - **环境故障（熔断打开）→ fail fast**：合并立即拒收（计入 `breaker_open`），不积压、不阻塞。
 - **熔断器（per shard）**：连续 2 次 flush 未被 2xx 确认即打开——清空代缓存与在途批（计入 `breaker_open`），停止常规 flush 与合并。此后每 `retry.probe_interval`（默认 2s）探测一次：发送空请求探活（Prometheus 对空写返回 2xx）。空探活为必要设计：fail fast 丢弃使缓存持续为空，恢复探测不能依赖新数据流入。探测成功即关闭熔断恢复正常。**fail fast 加探测恢复**：中断期间零积压、不对远端形成突发压力；对 out-of-order 拒绝场景可自愈——远端一旦接受探测即恢复，后续数据时间戳必然新于中断前。
 - `clock.go`：**时钟检查（顶层键 `clock_check`，与 `remote_write` 平级，默认开启）与全局发送门控**。动机：虚机快照还原后本地时钟在启动阶段漂移、系统校准完成后恢复，该窗口内以漂移时间戳推送，轻则降低 instant query 可见性（查询侧依赖 `--query.lookback-delta`，默认 5m），重则被远端按 out-of-order 拒绝（Prometheus 默认 `--tsdb.out-of-order-time-window=0` 拒绝时钟回退样本）。机制为**以周期测量代替固定启动延迟（start_delay）**：测量收敛即恢复发送，无需按最坏情况盲等。monitor 为全局单例（每管线一个，全部目的地共享同一门控），持有 N 个探测端点（每目的地条目的 URL 与已解析认证头），每 `clock_check.interval`（默认 30s）执行一个探测周期：按轮转顺序逐目的地探测（轮转起点逐周期移动，死接收端不固定占用首探位），**取首个成功读数为当前偏差**——前提假设为各接收端时钟一致（同一 NTP 基础设施），测谁等价；一个周期内全部探测失败记为一次失败周期，连续 2 个失败周期进入 UNKNOWN。单次探测为 HEAD（响应无 Date 头则改发 GET 一次，覆盖部分服务对 HEAD 不回 Date 的实现），读取响应 Date 头计算 `skew = 服务器时间 − 本地接收时刻 + rtt/2`（正值 = 本地慢；Date 头粒度 1s，测量误差上限 ≈ rtt/2 + 1s，相对 5m 阈值可忽略）。任何 HTTP 状态码（404/405/401 等）只要有可解析的 Date 头即视为探测成功——探测只读取时间，不涉及写路径语义。门控三态：
@@ -206,7 +206,7 @@ socket ──► gzip.Reader/zstd.Decoder ──► bufio 窗口(256KB) ──�
 
 ### 4.8 internal/observation —— 自观测与进程接口
 
-- 自有指标统一前缀 `promwriter_`。**发送侧指标全部携带 `destination` 标签**（取 `remote_write` 条目的 `name`，扇出前丢弃的目的地为空值）：`promwriter_sent_samples_total{destination}` / `promwriter_sent_bytes_total{destination}` / `promwriter_sent_requests_total{destination}`；`promwriter_dropped_samples_total{destination,reason=superseded|series_overflow|breaker_open|clock_skew|non_retryable|out_of_order|duplicate|retries_exhausted|scrape_rollback}`；`promwriter_shard_queue_length{destination,shard}`（缓存中未发送样本水位，即未发送代的样本数）；`promwriter_shard_cache_series{destination,shard}`（缓存条目数，即最新代 series 基数，受 `queue.max_series` 约束）；`promwriter_shard_breaker_open{destination,shard}`（熔断状态，1 = 打开）；`promwriter_flush_duration_seconds{destination}`；`promwriter_egress_wait_seconds{destination}`（扇出对单目的地代缓存合并的耗时直方图——持续增长说明基数接近预算或锁竞争，正常为微秒级）。抓取侧指标不变：`promwriter_scrape_duration_seconds{job}`；`promwriter_scrape_errors_total{job,reason}`。scrape 侧 up/scrape_* 指标由 health.go 产生并经数据面透传。指标暴露于 `-http.listen`（默认 :9199）的 `/metrics`。时钟偏差 gauge `promwriter_clock_deviation_seconds`（绝对值）不在 `/metrics` 暴露：经内置 `promwriter-clock` 作业抓取 `/-/clock` 并由独立旁路推送，时间戳取服务端，门控关闭期间持续可查（见 §4.7）。远端告警判定：BAD 门控 `abs(promwriter_clock_deviation_seconds) > threshold`；UNKNOWN（探测失联）`time() - timestamp(promwriter_clock_deviation_seconds) > 2*interval or absent(promwriter_clock_deviation_seconds)`——instant 查询受 lookback-delta（默认 5m）截断，序列冻结超时后仅 absent 分支可触发，故两分支缺一不可，建议配 `for: 10m` 吞启动瞬态。
+- 自有指标统一前缀 `promwriter_`。**发送侧指标全部携带 `destination` 标签**（取 `remote_write` 条目的 `name`，扇出前丢弃的目的地为空值）：`promwriter_sent_samples_total{destination}` / `promwriter_sent_bytes_total{destination}` / `promwriter_sent_requests_total{destination}`；`promwriter_dropped_samples_total{destination,reason=superseded|series_overflow|breaker_open|clock_skew|non_retryable|out_of_order|duplicate|retries_exhausted|scrape_rollback}`；`promwriter_shard_queue_length{destination,shard}`（缓存中未发送样本水位，即未发送代的样本数）；`promwriter_shard_cache_series{destination,shard}`（在途条目数——快照即清理，稳态为 0 至一个 flush 周期的到达量，受 `queue.max_series` 约束）；`promwriter_shard_breaker_open{destination,shard}`（熔断状态，1 = 打开）；`promwriter_flush_duration_seconds{destination}`；`promwriter_egress_wait_seconds{destination}`（扇出对单目的地代缓存合并的耗时直方图——持续增长说明基数接近预算或锁竞争，正常为微秒级）。抓取侧指标不变：`promwriter_scrape_duration_seconds{job}`；`promwriter_scrape_errors_total{job,reason}`。scrape 侧 up/scrape_* 指标由 health.go 产生并经数据面透传。指标暴露于 `-http.listen`（默认 :9199）的 `/metrics`。时钟偏差 gauge `promwriter_clock_deviation_seconds`（绝对值）不在 `/metrics` 暴露：经内置 `promwriter-clock` 作业抓取 `/-/clock` 并由独立旁路推送，时间戳取服务端，门控关闭期间持续可查（见 §4.7）。远端告警判定：BAD 门控 `abs(promwriter_clock_deviation_seconds) > threshold`；UNKNOWN（探测失联）`time() - timestamp(promwriter_clock_deviation_seconds) > 2*interval or absent(promwriter_clock_deviation_seconds)`——instant 查询受 lookback-delta（默认 5m）截断，序列冻结超时后仅 absent 分支可触发，故两分支缺一不可，建议配 `for: 10m` 吞启动瞬态。
 - 自身指标接入远端的方式为**自监控 job**（示例配置默认启用：job_name promwriter 抓取自身 :9199/metrics），而非直接注入发送流。自身指标与业务指标经由同一条管道，用户可用普通 scrape 配置（labels、relabel、interval）对其加工。
 - CLI 旗标：`-config.file` / `-http.listen` / `-log.level` / `-version`（打印版本后退出）。**main.go 使用私有 `flag.FlagSet` 解析命令行**——VM promrelabel 的传递依赖（lib/logger、lib/bytesutil→lib/filestream、lib/fs、lib/buildinfo）在包 init 时向 Go 默认全局旗标注册表注册 `-version`、`-logger*`、`-fs.*` 等旗标。这些代码被链接但不执行（数据路径无文件 IO），私有 FlagSet 保证其不出现在 `-h` 输出中、不可被解析。
 - **热加载（SIGHUP 或 POST /-/reload）**：语义为保旧更新，与 Prometheus reload 语义对齐——①新配置解析失败（校验不通过、保留头冲突、auth 互斥冲突等）时，旧管线原样继续运行，仅记录错误；②discovery `ApplyConfig` 失败同样保留旧管线；③停旧管线（目标按消失处理，发 staleness 标记，flush 窗口 15s）后构建新管线，构建失败时自动回退（重新 ApplyConfig 旧配置并重建旧管线），回退也失败才判定为致命错误、进程退出。停机接收 SIGTERM/SIGINT：停止抓取（中止在途，Rollback）、在 `flush_on_shutdown`（默认 15s）窗口内尽力 flush、退出；未 flush 部分丢弃，不发 staleness。
@@ -222,7 +222,7 @@ socket ──► gzip.Reader/zstd.Decoder ──► bufio 窗口(256KB) ──�
 | ② | 批量大小 | `remote_write[].batch.samples` / `batch.bytes` / `batch.flush_interval` / `batch.flush_jitter` | 2000 样本 / 4MiB / 5s / 1s | 三条件任一满足即 flush，见 §4.7 |
 | ③ | 拉取打散 | 零配置（由 `scrape_interval` 隐含） | 自动 | 内建 offset：`fnv64a(hostname ‖ labels)` 决定目标在 interval 内的相位，大目标天然错峰；跨周期稳定 |
 | ④ | 推送并发 | `remote_write[].shards` + `batch.flush_jitter` | 1 | shard 数为并发 HTTP 请求数上限；flush_jitter 防止多 shard 同拍共振 |
-| ⑤ | 缓存基数上界 | `remote_write[].queue.max_series` | 100000 | 每 shard 代缓存条目上限（上界 ≈ 基数 × ~250B）；超界逐出最老条目计 `series_overflow`，应设高于预期 series 基数 |
+| ⑤ | 在途缓存上界 | `remote_write[].queue.max_series` | 100000 | 每 shard 代缓存条目上限：界单轮在途条目数（慢排水时一轮内的驻留上界，≈ 条目 × 250B）；超界逐出最老条目计 `series_overflow`，应设高于单目标单轮 series 数 |
 
 相关但不属于控制点的发送侧参数：`queue.max_pending_samples`（弃用：加载时映射为 `max_series` 并告警）、`queue.max_wait`（弃用：无操作，合并永不阻塞）、`retry.attempts` / `min_backoff` / `max_backoff` / `probe_interval`、`flush_on_shutdown`（停机窗口取各目的地最大值）、顶层 `clock_check.enabled` / `threshold` / `interval`（全局时钟门控，见 §4.7）。
 
@@ -236,11 +236,11 @@ socket ──► gzip.Reader/zstd.Decoder ──► bufio 窗口(256KB) ──�
 | `queue.max_series` | 100000 | 500000 |
 | `batch.samples` | 2000 | 10000 |
 | `batch.bytes` | 4MiB | 8MiB |
-| 缓存内存上界/目的地 | ~25MB（按需，无地板） | ~125MB（按需，无地板） |
+| 缓存驻留上界/目的地 | ~25MB（仅慢排水期，无地板） | ~125MB（仅慢排水期，无地板） |
 | 适用 series 基数/目的地 | <10 万 | 10 万–50 万 |
 | 适用输入速率 | <1k 样本/s | 1k–20k 样本/s |
 
-判定依据：单分片排水上限 ≈ `batch.samples ÷ 单请求延迟`（本地接收端 RTT ~0.1s 时精简画像约 20k 样本/s 的理论上限，含重试与 flush 间隔后按 10 倍余量取 1k 样本/s）；`batch.samples` 提高仅影响突发切批粒度（低速率下 flush_interval 恒先触发，行为不变），k8s 画像同时调大 `batch.bytes` 以避免肥标签（~600B/序列）在 ~7k 样本处提前触发字节阈值。代缓存上界按基数计（`max_series` × ~250B），k8s 画像的 50 万条目对应高基数集群；正常路径驻留仅为实际基数（一轮抓取内的活跃 series），慢目的地故障期额外驻留一代。
+判定依据：单分片排水上限 ≈ `batch.samples ÷ 单请求延迟`（本地接收端 RTT ~0.1s 时精简画像约 20k 样本/s 的理论上限，含重试与 flush 间隔后按 10 倍余量取 1k 样本/s）；`batch.samples` 提高仅影响突发切批粒度（低速率下 flush_interval 恒先触发，行为不变），k8s 画像同时调大 `batch.bytes` 以避免肥标签（~600B/序列）在 ~7k 样本处提前触发字节阈值。代缓存快照即清理：正常路径（接收端跟得上）稳态驻留 ≈ 0——flush tick 取走脏条目即删除；`max_series` × ~250B 是**慢排水期**的驻留上界（一轮内的条目数封顶），k8s 画像的 50 万条目对应高基数集群单轮规模。
 
 ---
 
@@ -254,12 +254,12 @@ socket ──► gzip.Reader/zstd.Decoder ──► bufio 窗口(256KB) ──�
 | gzip 解压窗口 | N_target × 32KB | gzip 格式固有滑窗 |
 | zstd 解码窗口 | N_target(enable_zstd 默认开启) × ≤8MiB | 解码器经 sync.Pool 复用；8MiB 为 `WithDecoderMaxWindow` 单帧上限（解压炸弹防护），解压总量另受 body_size_limit 约束 |
 | sink 微批 | N_target × 水位线(1000) × ~150B | OnSample 到转发之间的在途样本 |
-| shard 代缓存 | N_shard × min(series 基数, max_series) × ~250B | 条目按需分配（无地板），上界由 `queue.max_series` 封顶；慢目的地故障期每 series 额外驻留一代 |
+| shard 代缓存 | N_shard × min(单轮 series 数, max_series) × ~250B | 快照即清理：仅脏条目驻留（在途）；正常路径 ≈ 一个 flush 周期内的到达量（趋近 0），慢排水/故障期至多一代；条目按需分配（无地板），`queue.max_series` 封顶单轮 |
 | 在途 HTTP 批 | N_shard × 1 × ≤4MiB | snappy 编码与发送中的请求 |
 | staleness tracker | N_target × min(系列数, 100000) × ~200B | per-target 上轮 series 集合；超上限随机子集退化（偏差可接受） |
 | series/relabel/metadata 缓存 | 有界 LRU（10000/10000/100000） | 三个缓存各自独立上限 |
 
-对比 Prometheus 原生实现：单目标 buffer 稳态占用等于历史最大响应体（无上界）；promwriter 为常数。这是流式架构的核心约束与验证指标（见 §14 内存基准）。
+对比 Prometheus 原生实现：单目标 buffer 稳态占用等于历史最大响应体（无上界）；promwriter 为常数。这是流式架构的核心约束与验证指标（见 §14 内存基准）。快照即清理后，随 series 总基数线性增长的常驻项仅剩 staleness tracker（功能性必需：staleness diff 依赖上轮集合，见 tracker.go 上限）；代缓存与在途批均按轮/按流量计。
 
 ---
 
@@ -336,8 +336,8 @@ remote_write:                        # 目的地列表（每条目独立生效�
       flush_jitter: 1s               # ④ 推送打散
     shards: 1                        # ④ 推送并发（默认；集群级目标或高延迟接收端配 4）
     queue:
-      max_series: 100000             # ⑤ 每 shard 缓存条目上限（上界 ≈ 基数 × ~250B，
-                                     #    按需分配无地板）；高基数场景调高
+      max_series: 100000             # ⑤ 每 shard 在途条目上限（慢排水期一轮内的
+                                     #    驻留上界 ≈ 条目 × 250B，正常路径趋近 0）
     retry:
       probe_interval: 2s             # 熔断打开期间的探测周期
     headers:
@@ -345,7 +345,7 @@ remote_write:                        # 目的地列表（每条目独立生效�
   - name: backup                     # 第二目的地：独立缓存/熔断/认证
     url: https://prom-backup.example.com/api/v1/write
     queue:
-      max_series: 300000             # 高基数目的地单独调高缓存上界
+      max_series: 300000             # 高基数目的地单独调高单轮在途上界
 
 scrape_configs:
   - job_name: node
@@ -464,7 +464,7 @@ promwriter/                           # module promwriter（二进制名与 modu
 
 ## 13. 实现状态与后续路线
 
-> 当前状态（2026-12）：下列里程碑的实现与测试已全部完成——`go build ./...`、`go vet ./...`、`go test ./... -count=1`（含 `-race` 于 config/scrape/sink/sender）全部通过（config/parser/relabel/scrape/sink/sender 六包测试 + E2E 全链路）。2026-12 增补：拉取侧 `enable_zstd`（默认 true；zstd 解码与 q 差序协商头）及自观测 /metrics 的 zstd 响应，含配置解析校验与 E2E 用例；时钟检查门控（默认开启；探测/三态门控，含门控开合、连续失败、GET 回退与配置解析用例）；时钟偏差指标重构为 `promwriter_clock_deviation_seconds`（绝对值）——经 `/-/clock` 端点、内置 `promwriter-clock` 作业与独立旁路（attempts=1，服务端时间戳）推送，`/metrics` 不再暴露时钟 gauge，UNKNOWN 判定改用 `timestamp()`/`absent()` 告警表达式，含端点输出、旁路投递、标签注入、作业注入用例，并完成全链路冒烟验证（门控开合、探测失联、关停 flush 路径）；`clock_check` 新增 labels / relabel_configs / metric_relabel_configs 三项标签机制——经同一 VM 解码器解析并复制进注入作业的同名字段，执行路径与普通抓取作业完全一致（静态组标签、目标重标签、样本重标签），external_labels 照常生效，`scrape_configs` 中 `promwriter-clock` 作业名保留拒绝，入口收敛于 `clock_check`（含配置解析与 E2E 标签链路用例）；**多目的地 remote_write 高可用**（完整设计见 [docs/remote-write-ha.md](remote-write-ha.md)，五阶段全部落地）——`remote_write` 列表化（每条目独立缓存/熔断/认证/批参数，`name` 唯一标识）、`clock_check` 提升为顶层全局键（旧格式兼容提升 + deprecation 警告，顶层与嵌套并存报错）、单阶段非阻塞扇出（每目的地 `TryAddBatch` 整批原子合并，`promwriter_egress_wait_seconds{destination}` 记录合并耗时）、发送侧指标全部加 `destination` 标签（**破坏性标签 schema 变更**）、时钟监控改为全局单例轮询全部目的地（轮转探测取首个成功读数，连续 2 个全失败周期进入 UNKNOWN）、时钟旁路每目的地一条 lane 同步扇出、停机冲刷窗口取各条目最大值且各目的地并行 Close；**代缓存发送语义**（见 §4.7）——shard 队列重构为按 series 的代缓存（`queue.max_series` 界基数，默认 100000，内存上界 ≈ 基数 × ~250B 按需无地板），生产者永不等待，慢目的地滞留旧代由下一轮抓取覆盖（`superseded`），基数超界逐出最老（`series_overflow`），`max_pending_samples` 弃用映射为 `max_series`、`max_wait` 弃用无操作（加载时告警），新增 `promwriter_shard_cache_series{destination,shard}` 指标（含代合并/覆盖/逐出/快照 COW 单测、慢目的地非阻塞与代覆盖 E2E、双目的地进程实测：快目的地 100% 零丢失、慢目的地只发最新代、pending 恒一代理、单目的地 5s/POST 期间抓取均值 9.4ms/轮）（含配置两格式/扇出非阻塞/接收端故障隔离/轮询门控/旁路扇出用例）。以下保留为设计演进记录与后续增强路线。
+> 当前状态（2026-12）：下列里程碑的实现与测试已全部完成——`go build ./...`、`go vet ./...`、`go test ./... -count=1`（含 `-race` 于 config/scrape/sink/sender）全部通过（config/parser/relabel/scrape/sink/sender 六包测试 + E2E 全链路）。2026-12 增补：拉取侧 `enable_zstd`（默认 true；zstd 解码与 q 差序协商头）及自观测 /metrics 的 zstd 响应，含配置解析校验与 E2E 用例；时钟检查门控（默认开启；探测/三态门控，含门控开合、连续失败、GET 回退与配置解析用例）；时钟偏差指标重构为 `promwriter_clock_deviation_seconds`（绝对值）——经 `/-/clock` 端点、内置 `promwriter-clock` 作业与独立旁路（attempts=1，服务端时间戳）推送，`/metrics` 不再暴露时钟 gauge，UNKNOWN 判定改用 `timestamp()`/`absent()` 告警表达式，含端点输出、旁路投递、标签注入、作业注入用例，并完成全链路冒烟验证（门控开合、探测失联、关停 flush 路径）；`clock_check` 新增 labels / relabel_configs / metric_relabel_configs 三项标签机制——经同一 VM 解码器解析并复制进注入作业的同名字段，执行路径与普通抓取作业完全一致（静态组标签、目标重标签、样本重标签），external_labels 照常生效，`scrape_configs` 中 `promwriter-clock` 作业名保留拒绝，入口收敛于 `clock_check`（含配置解析与 E2E 标签链路用例）；**多目的地 remote_write 高可用**（完整设计见 [docs/remote-write-ha.md](remote-write-ha.md)，五阶段全部落地）——`remote_write` 列表化（每条目独立缓存/熔断/认证/批参数，`name` 唯一标识）、`clock_check` 提升为顶层全局键（旧格式兼容提升 + deprecation 警告，顶层与嵌套并存报错）、单阶段非阻塞扇出（每目的地 `TryAddBatch` 整批原子合并，`promwriter_egress_wait_seconds{destination}` 记录合并耗时）、发送侧指标全部加 `destination` 标签（**破坏性标签 schema 变更**）、时钟监控改为全局单例轮询全部目的地（轮转探测取首个成功读数，连续 2 个全失败周期进入 UNKNOWN）、时钟旁路每目的地一条 lane 同步扇出、停机冲刷窗口取各条目最大值且各目的地并行 Close；**代缓存发送语义**（见 §4.7）——shard 队列重构为按 series 的代缓存（`queue.max_series` 界单轮在途条目数，默认 100000；**快照即清理**：flush tick 取走脏条目即删除，稳态驻留仅为在途数据、与 series 总基数解耦，慢排水期至多驻留一代），生产者永不等待，慢目的地滞留旧代由下一轮抓取覆盖（`superseded`），单轮超界逐出最老（`series_overflow`），`max_pending_samples` 弃用映射为 `max_series`、`max_wait` 弃用无操作（加载时告警），新增 `promwriter_shard_cache_series{destination,shard}` 指标（含代合并/覆盖/逐出/快照即清理与 COW 单测、慢目的地非阻塞与代覆盖 E2E、双目的地进程实测：快目的地 100% 零丢失、慢目的地只发最新代、pending 恒一代理、单目的地 5s/POST 期间抓取均值 9.4ms/轮）（含配置两格式/扇出非阻塞/接收端故障隔离/轮询门控/旁路扇出用例）。以下保留为设计演进记录与后续增强路线。
 
 | 里程碑 | 状态 | 内容 |
 |---|---|---|
@@ -473,7 +473,7 @@ promwriter/                           # module promwriter（二进制名与 modu
 | M3 relabel 与语义对齐 | 已完成 | VM relabel 双层 + LRU 缓存 + honor/limits/rollback/staleness 语料测试（§8 清单逐项）；偏差表收敛 |
 | M4 发送面硬化 | 已完成 | N shard/jitter/重试矩阵（5xx 退避/429 Retry-After/4xx 丢弃）/背压与熔断/有损边界/E2E。**待补充**：内存恒定性基准、混沌测试 |
 | M5 多目的地高可用 | 已完成 | remote_write 列表化 + 单阶段非阻塞扇出 + clock_check 顶层全局键 + 全局时钟轮询探测 + 旁路扇出 + 指标 destination 标签（设计：docs/remote-write-ha.md） |
-| M6 代缓存发送语义 | 已完成 | shard 代缓存（max_series 基数上界，上界 ≈ 基数 × ~250B 按需）+ 代覆盖 superseded / 逐出 series_overflow + max_pending_samples/max_wait 弃用告警 + promwriter_shard_cache_series 指标 + 单测/E2E/双目的地进程实测 |
+| M6 代缓存发送语义 | 已完成 | shard 代缓存（快照即清理：稳态在途、慢排水至多一代；max_series 界单轮条目数）+ 代覆盖 superseded / 逐出 series_overflow + max_pending_samples/max_wait 弃用告警 + promwriter_shard_cache_series 指标 + 单测/E2E/双目的地进程实测 |
 
 ## 14. 测试策略
 

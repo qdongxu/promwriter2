@@ -25,7 +25,7 @@ type Metrics struct {
 	SentRequests *prometheus.CounterVec
 	// ShardQueueLength is the pending-sample count per destination and shard.
 	ShardQueueLength *prometheus.GaugeVec
-	// CacheSeries is the cached series-entry count per destination and shard.
+	// CacheSeries is the in-flight series-entry count per destination and shard.
 	CacheSeries *prometheus.GaugeVec
 	// BreakerOpen is the breaker state per destination and shard (1 = open).
 	BreakerOpen *prometheus.GaugeVec
@@ -65,7 +65,7 @@ func New(reg prometheus.Registerer) *Metrics {
 		}, []string{"destination", "shard"}),
 		CacheSeries: factory.NewGaugeVec(prometheus.GaugeOpts{
 			Name: "promwriter_shard_cache_series",
-			Help: "Cached series entries per remote write destination and shard: the latest generation of each distinct series (bounded by queue.max_series).",
+			Help: "Unsent series entries held in a shard's generation cache per remote write destination and shard: in-flight data only (a snapshot removes what it returns), bounded by queue.max_series.",
 		}, []string{"destination", "shard"}),
 		BreakerOpen: factory.NewGaugeVec(prometheus.GaugeOpts{
 			Name: "promwriter_shard_breaker_open",
@@ -154,7 +154,7 @@ func (d *DestMetrics) SetQueueLength(shard string, n float64) {
 	d.m.ShardQueueLength.WithLabelValues(d.dest, shard).Set(n)
 }
 
-// SetCacheSeries stores one shard's cached series-entry count.
+// SetCacheSeries stores one shard's in-flight series-entry count.
 func (d *DestMetrics) SetCacheSeries(shard string, n float64) {
 	if d == nil {
 		return

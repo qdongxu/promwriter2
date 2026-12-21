@@ -190,7 +190,7 @@ remote_write:
     # - name: backup
     #   url: http://prom-backup:9090/api/v1/write
     #   queue:
-    #     max_series: 300000            # 基数更大的接收端可单独调高预算
+    #     max_series: 300000            # 单轮 series 数更大的接收端可单独调高预算
 
     # ---- 调优（注释值即默认值，按需修改）----
     # timeout: 30s              # 单次 POST 尝试超时
@@ -202,14 +202,16 @@ remote_write:
     #                            # 原子合并（代覆盖语义见 docs/remote-write-ha.md §3.1）。
     # queue:
     #   max_series: 100000
-    #                            # 每分片代缓存条目上限（每条 ≈ 一个 series
-    #                            # 的最新一代，~250B，按需增长、无预分配
-    #                            # 地板）。缓存只驻留最新一代：接收端慢时
-    #                            # 旧代被下一轮抓取覆盖（丢旧保新），内存
-    #                            # 与积压深度、抖动时长无关。新 series 超界
-    #                            # 时逐出最老一代（series_overflow），应设
-    #                            # 高于预期单分片 series 基数。多目的地内存
-    #                            # 上界 = Σ min(基数, shards × max_series) × 250B
+    #                            # 每分片在途条目上限（快照即清理：flush
+    #                            # 取走即删，正常路径稳态驻留趋近 0；慢
+    #                            # 排水期至多滞留一代，每条 ≈ 一个 series
+    #                            # 的最新一代，~250B，受此值封顶，无预分
+    #                            # 配地板）。接收端慢时旧代被下一轮抓取
+    #                            # 覆盖（丢旧保新），内存与积压深度、抖
+    #                            # 动时长解耦。单轮在途超界时逐出最老
+    #                            # 一代（series_overflow），应设高于单目
+    #                            # 标单轮 series 数。慢排水期多目的地内存
+    #                            # 上界 = Σ min(单轮 series 数, max_series) × 250B
     # batch:
     #   samples: 2000           # 每请求样本数阈值
     #   bytes: 4194304          # 每请求未压缩字节阈值（4MiB）
@@ -228,7 +230,7 @@ remote_write:
     # batch.samples 只影响突发切批粒度：低速率时 flush_interval 恒先触发，
     # 提高它不改变低量节点的行为；调大 bytes 是为避免肥标签在 ~7k 样本处
     # 提前触发字节阈值。三件套需与分片/缓存预算一起调，保证预算覆盖
-    # 单轮 series 基数（shards × max_series ≥ 基数）：
+    # 单轮 series 数（shards × max_series ≥ 单轮 series 数）：
     #   shards: 4
     #   queue:
     #     max_series: 500000
@@ -315,14 +317,16 @@ remote_write:
 #                    抓取照常运行）
 #   丢弃计数       → promwriter_dropped_samples_total{destination,reason=...}
 #                    reason ∈ {superseded（慢目的地旧代被新一轮抓取覆盖）,
-#                    series_overflow（基数超过 max_series 逐出最老）,
+#                    series_overflow（单轮在途超过 max_series 逐出最老）,
 #                    breaker_open, clock_skew, non_retryable, out_of_order,
 #                    duplicate, retries_exhausted, scrape_rollback}
 #   扇出合并       → promwriter_egress_wait_seconds{destination}：代缓存合并
-#                    耗时（微秒级；持续增长 = 基数逼近 max_series 或锁竞争）
+#                    耗时（微秒级；持续增长 = 单轮在途条目数逼近 max_series
+#                    或锁竞争）
 #   缓存水位       → promwriter_shard_queue_length{destination,shard}（未发送
 #                    代样本数）与 promwriter_shard_cache_series{destination,
-#                    shard}（驻留 series 数，接近 max_series 时应调高预算）
+#                    shard}（在途条目数——快照即清理，正常路径稳态趋近 0；
+#                    持续接近 max_series 时应调高预算）
 #   热加载         → SIGHUP 或 POST /-/reload；新配置校验失败时旧管线原样继续
 #   自观测         → -http.listen（默认 :9199）的 /metrics、/-/healthy、/-/ready；
 #                    上方自监控 job 默认开启，把 promwriter_* 也推到远端
