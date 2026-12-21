@@ -12,18 +12,23 @@ import (
 	"promwriter/internal/parser"
 )
 
-// recEgress 恒拥塞并记录每次 Add 到达的 series 名，用于并发阶段二的行为
-// 断言（顺序、并行度、逻辑与）。
+// recEgress 可配置阶段一行为与 Add 延迟/结果，并记录每次 Add 到达的
+// series 名，用于并发阶段二的行为断言（顺序、并行度、逻辑与、上限语义）。
 type recEgress struct {
-	mu     sync.Mutex
-	names  []string
-	delay  time.Duration
-	accept bool
+	mu        sync.Mutex
+	names     []string
+	tryAccept bool // TryAdd 直接接纳（快目的地）
+	delay     time.Duration
+	accept    bool
+	addCalled int
 }
 
-func (e *recEgress) TryAdd(series parser.Series) (bool, bool) { return false, true }
+func (e *recEgress) TryAdd(series parser.Series) (bool, bool) { return e.tryAccept, !e.tryAccept }
 
 func (e *recEgress) Add(ctx context.Context, series parser.Series) bool {
+	e.mu.Lock()
+	e.addCalled++
+	e.mu.Unlock()
 	if e.delay > 0 {
 		select {
 		case <-time.After(e.delay):
@@ -96,5 +101,75 @@ func TestFanoutConcurrentPreservesPerDestinationOrder(t *testing.T) {
 	}
 	if got := b.recorded(); !reflect.DeepEqual(got, want) {
 		t.Errorf("目的地 b 的顺序 = %v, want %v", got, want)
+	}
+}
+
+func TestFanoutConcurrentNoHomeWaitsForParentBudget(t *testing.T) {
+	// 数据无任何接纳时（两个目的地都拥塞且长等不接纳），等待只受父 ctx
+	// （抓取预算）约束：max_wait 不得提前截断。父 ctx 500ms、max_wait
+	// 100ms → 两个等待都应跑到 ~500ms。
+	a := &recEgress{delay: 2 * time.Second, accept: false}
+	b := &recEgress{delay: 2 * time.Second, accept: false}
+	f := &Fanout{dests: []*destState{recDest(a, 100*time.Millisecond), recDest(b, 100*time.Millisecond)}}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if f.Add(ctx, seriesOf("m", parser.Sample{Value: 1, Timestamp: 1})) {
+		t.Fatal("无目的地接纳时 Add 必须返回假")
+	}
+	if elapsed := time.Since(start); elapsed < 400*time.Millisecond {
+		t.Fatalf("Add 耗时 %v；无宿主时等待应跑满父预算 ~500ms，而非被 max_wait=100ms 截断", elapsed)
+	}
+	if len(a.recorded()) != 1 || len(b.recorded()) != 1 {
+		t.Fatalf("各目的地 Add 次数 = %d/%d，want 1/1", len(a.recorded()), len(b.recorded()))
+	}
+}
+
+func TestFanoutConcurrentFirstAcceptBoundsLaggards(t *testing.T) {
+	// 首个接纳后其余等待从该时刻起受 max_wait 封顶：a 在 300ms 接纳，
+	// b 长等永不接纳，max_wait 100ms → b 应在 ~300+100=400ms 被取消
+	// （而非 100ms，也非父预算 5s）。
+	a := &recEgress{delay: 300 * time.Millisecond, accept: true}
+	b := &recEgress{delay: 2 * time.Second, accept: false}
+	f := &Fanout{dests: []*destState{recDest(a, 100*time.Millisecond), recDest(b, 100*time.Millisecond)}}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	start := time.Now()
+	if f.Add(ctx, seriesOf("m", parser.Sample{Value: 1, Timestamp: 1})) {
+		t.Fatal("b 未接纳时 Add 必须返回假")
+	}
+	elapsed := time.Since(start)
+	if elapsed < 350*time.Millisecond {
+		t.Fatalf("Add 耗时 %v；laggard 至少等到首个接纳（300ms）", elapsed)
+	}
+	if elapsed >= 800*time.Millisecond {
+		t.Fatalf("Add 耗时 %v；首个接纳后 laggard 应在 ~300+100ms 被封顶", elapsed)
+	}
+}
+
+func TestFanoutConcurrentPhaseOneAcceptBoundsWait(t *testing.T) {
+	// 快目的地在阶段一非阻塞接纳（hasHome=true）即触发有界模式：拥塞
+	// 者的等待从一开始就受 max_wait 封顶（单慢不拖整轮，v1.4.1 隔离
+	// 语义保持）。
+	fast := &recEgress{tryAccept: true}
+	slow := &recEgress{delay: 2 * time.Second, accept: false}
+	f := &Fanout{dests: []*destState{recDest(fast, time.Second), recDest(slow, 100*time.Millisecond)}}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	start := time.Now()
+	if f.Add(ctx, seriesOf("m", parser.Sample{Value: 1, Timestamp: 1})) {
+		t.Fatal("slow 未接纳时 Add 必须返回假")
+	}
+	if elapsed := time.Since(start); elapsed >= 400*time.Millisecond {
+		t.Fatalf("Add 耗时 %v；阶段一已接纳时拥塞者应被 max_wait=100ms 封顶", elapsed)
+	}
+	if fast.addCalled != 0 {
+		t.Fatalf("快目的地不应进入阶段二（Add 次数 = %d，want 0）", fast.addCalled)
+	}
+	if len(slow.recorded()) != 1 {
+		t.Fatalf("拥塞者 Add 次数 = %d，want 1", len(slow.recorded()))
 	}
 }

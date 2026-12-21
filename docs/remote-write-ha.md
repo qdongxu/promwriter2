@@ -86,7 +86,7 @@ func (f *Fanout) Add(ctx context.Context, series parser.Series) bool {
         }
         // 非拥塞失败已在 TryAdd 内计数（breaker_open / clock_skew）
     }
-    // 阶段二（有界等待）：仅拥塞目的地，单次等待上限为 queue.max_wait。
+    // 阶段二（并发等待）：仅拥塞目的地；无宿主时随父 ctx，首个接纳后各自受 queue.max_wait 封顶。
     for _, d := range congested {
         wctx, cancel := context.WithTimeout(ctx, d.maxWait)
         if !d.egress.Add(wctx, series) {
@@ -100,7 +100,7 @@ func (f *Fanout) Add(ctx context.Context, series parser.Series) bool {
 
 每个目的地为独立的 `sender.Sender` 实例：独立分片队列（按 label hash 路由，保持每系列顺序）、独立熔断器、独立 `Client`（认证独立解析）、独立 `Batcher`。时钟门控为全局单例：全部 `Sender` 读取同一 `ClockMonitor` 的门控状态（第 7 节）。sink 代码不变（仍持有单一 `Egress` 字段）；`buildPipeline` 构造 `Fanout` 并注入 sink。
 
-阶段一的语义保证：健康目的地的 series 在本阶段即入队，其入队时刻先于任何拥塞目的地的等待（需求 2）。阶段二按目的地的 `queue.max_wait` 派生独立等待上限；父上下文（scrape ctx）仍为 flush 的总界限。扇出对每个 series 顺序执行，目的地内的系列顺序保持（RW2 要求）。
+阶段一的语义保证：健康目的地的 series 在本阶段即入队，其入队时刻先于任何拥塞目的地的等待（需求 2）。阶段二对拥塞目的地**并发**等待：本条 series 尚无任何接纳时，各等待仅受父上下文（scrape ctx，即抓取预算）约束；任一目的地接纳（阶段一或并发等待）后，其余等待从该时刻起各自受 `queue.max_wait` 封顶。父上下文仍为一切等待的总上限。多个拥塞目的地的等待并行，时长不再成倍累加；扇出对每个 series 顺序执行（阶段二全部结束后才处理下一条），目的地内的系列顺序保持（RW2 要求）。
 
 时钟旁路（内置 promwriter-clock 作业的出口）不使用两阶段：各目的地的 `ClockLane` 为同步发送，时钟作业的 flush 顺序调用各 lane 的 `Add`，受抓取上下文界定（现有语义，目的地数量建议 ≤ 4）。
 
@@ -124,7 +124,7 @@ func (f *Fanout) Add(ctx context.Context, series parser.Series) bool {
     │   ← sink 出口边界：sink 不感知目的地数量
     ▼
  ④ Fanout ─── 阶段一：对全部目的地 TryAdd（非阻塞，零等待）
-    │             阶段二：仅对拥塞目的地 Add（≤ max_wait，超时丢 queue_full）
+    │             阶段二：拥塞目的地并发 Add（无宿主随父 ctx；首个接纳后 ≤ max_wait，超时丢 queue_full）
     │             返回值 = 各目的地结果的逻辑与
     │
     ├───────────────┬───────────────┬────── …（共 D 个目的地，结构完全对称）
@@ -148,7 +148,7 @@ func (f *Fanout) Add(ctx context.Context, series parser.Series) bool {
 | ① scrape pool | 抓取侧 | 每 job 一个 pool | 周期抓取 target 的 metrics body | 抓取失败/超时计 scrape error，不产生数据 |
 | ② parser | 抓取侧 | 抓取 goroutine 内 | body 解析为 series 流 | 解析错误的样本直接丢弃 |
 | ③ Appender | sink | 每次抓取一个 | 攒批并触发 flush；staleness 标记经 Emit 直通 | Rollback 时丢尾部计 scrape_rollback |
-| ④ Fanout | sink 的 Egress 边界 | 调用方（抓取 flush）goroutine | 两阶段扇出：先全目的地零等待，后仅拥塞者有界等待 | 等待上限 max_wait（默认 1s）；超时仅丢该目的地副本（queue_full），已入队目的地不受影响 |
+| ④ Fanout | sink 的 Egress 边界 | 调用方（抓取 flush）goroutine | 两阶段扇出：先全目的地零等待，后拥塞者并发等待 | 无宿主时上限为抓取预算；首个接纳后其余等待自该时刻受 max_wait（默认 1s）封顶；超时仅丢该目的地副本（queue_full），已入队目的地不受影响 |
 | ⑤ shard 路由 | 目的地 sender | 每 shard 一个 goroutine | Labels.Hash() % Shards 定向入队，同 label 恒入同分片（保序） | 无 |
 | ⑥ 分片队列 | 目的地 sender | 有界 chan（每分片一个） | 缓冲吸收瞬时不匹配；水位即背压判定点 | 队列满 → 进入 ④ 阶段二等待；超时丢 queue_full |
 | ⑦ Batcher | 目的地 sender | shard goroutine | 按样本数/字节数/tick 攒批，snappy+RW2 编码 | 无 |
@@ -160,7 +160,7 @@ func (f *Fanout) Add(ctx context.Context, series parser.Series) bool {
 ```text
 ┌ 抓取 goroutine（每 job；15s 一轮）─────────────────────┐
 │ 抓取 → 解析 → Appender.flush → Fanout.Add              │
-│ 阻塞上界：min(max_wait, scrape ctx 剩余)；正常时零等待 │
+│ 阻塞上界：无宿主=scrape ctx 剩余；首个接纳后=max_wait；正常时零等待 │
 └───────────────┬───────────────────────┬───────────────┘
                 │ 阶段一：入队（非阻塞） │
         ┌───────▼────────┐      ┌───────▼────────┐
@@ -199,7 +199,7 @@ B 批次     批1                           批2            （每 15s 到一批
 B 发送     ▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓   每批 20s > 到达间隔 15s
 B 队列                                    批2 排队  批2 仍未完 … 水位每周期 +1 批
 持续       若干周期后队列打满（默认 1 分片 × 10000 样本；总容量 = shards × max_pending_samples）
-打满后     fanout 阶段二：每 series 最多等 max_wait（默认 1s）
+打满后     fanout 阶段二（并发）：无接纳时等至抓取预算，首个接纳后其余等 max_wait（默认 1s）
            → 超时丢该 series（queue_full{destination=B}），仅丢 B
 A          阶段一零等待入队 + 独立 goroutine 发送，全程不受影响
 ```
@@ -243,7 +243,7 @@ remote_write:
     # 全部沿用现有字段与语义，每条目独立生效。
     queue:
       max_pending_samples: 10000   # 每分片预算（chan 按预算预分配，≈1MB 地板/分片）
-      max_wait: 1s                 # 有界等待上限（新增字段）
+      max_wait: 1s                 # 首个接纳后的等待上限（新增字段）
   - name: prom-b
     url: http://prom-b:9090/api/v1/write
 ```
@@ -254,12 +254,12 @@ remote_write:
 | --- | --- | --- | --- |
 | `name` | 每条目 | `rw-<序号>` | 目的地标识，用于指标 `destination` 标签、日志与告警 |
 | `queue.max_pending_samples` | 每条目 | 10000/分片 | 每分片待发送样本预算（界内存；chan 槽位按预算预分配，构成本目的地常驻内存地板，默认 1 分片 ≈ 1MB；深突发部署显式调高） |
-| `queue.max_wait` | 每条目 | 1s | `Add` 等待队列腾位的时间上限；超限按 `queue_full` 丢弃该目的地样本（新增字段，界时间） |
+| `queue.max_wait` | 每条目 | 1s | 首个目的地接纳后，其余拥塞目的地自接纳时刻起的等待上限；超限按 `queue_full` 丢弃该目的地样本（新增字段，界时间）。无任何接纳时等待受抓取预算（scrape_timeout）约束，不受此值截断 |
 | `shards` | 每条目 | 1 | 每目的地分片队列数（series 按标签哈希固定路由）；单分片同一时刻仅一个在途请求，排水吞吐 ≈ shards × batch.samples ÷ 单请求延迟；集群级目标（kubernetes/cAdvisor）或高延迟接收端配 4 |
 | `clock_check.*` | 顶层 | 同现值 | 全局时钟检查（enabled/threshold/interval/labels/relabel），语义见第 7 节 |
 | 其余字段 | 每条目 | 与现单目的地配置一致 | 每条目独立生效，语义与现状相同 |
 
-`queue.max_wait` 与 `queue.max_pending_samples` 分别界定拥塞目的地的时间与内存：`max_pending_samples` 决定可蓄积的样本量，`max_wait` 决定生产者为其等待的时间。单目的地历史行为为等待至 scrape 超时（默认 10s）；需要该行为时将 `max_wait` 调至 scrape_timeout 以上。
+`queue.max_wait` 与 `queue.max_pending_samples` 分别界定拥塞目的地的时间与内存：`max_pending_samples` 决定可蓄积的样本量，`max_wait` 决定首个接纳后生产者为其余目的地继续等待的时间。无任何接纳时等待仅受抓取预算约束——单目的地拥塞即回归历史“等待至 scrape 超时”行为（v1.5.0 语义）；需要更激进的 fail-fast 时调小 `max_wait`。
 
 ### 4.3 向后兼容
 
@@ -269,7 +269,7 @@ remote_write:
 2. 嵌套的 `clock_check` 提升为顶层键；顶层与嵌套同时存在时报错。
 3. 启动与 reload 时输出 deprecation 警告。
 
-新列表格式与 Prometheus 上游 `remote_write` 的数组形式一致。`queue.max_wait` 引入的语义收紧（单目的地等待上限从 scrape 超时变为 1s）在 RELEASE_NOTES.md 中显式记录。
+新列表格式与 Prometheus 上游 `remote_write` 的数组形式一致。v1.4.1 曾将单目的地等待上限收紧为 1s；v1.5.0 并发扇出后语义更新：无接纳时等待回归抓取预算，首个接纳后其余等待受 `queue.max_wait` 封顶（RELEASE_NOTES.md 显式记录）。
 
 ### 4.4 校验规则
 
