@@ -35,7 +35,7 @@ promwriter 从上游 Prometheus exporter 抓取指标，经标签重写后用 Re
 
 ## 发布历史
 
-- **v1.5.0（未发布）：移除 staleness 标记；扇出定稿为水位带准入**
+- **v1.5.0（2026-12-21）：移除 staleness 标记；扇出定稿为水位带准入**
 
   删除 staleness diff 全链路（sink 的 tracker 与 StaleNaN、loop/pool 的停机与目标删除标记路径）。
 
