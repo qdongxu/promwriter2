@@ -29,8 +29,6 @@ type Metrics struct {
 	BreakerOpen *prometheus.GaugeVec
 	// FlushDuration measures shard flushes by destination.
 	FlushDuration *prometheus.HistogramVec
-	// EgressWait measures the egress fanout's bounded wait per destination.
-	EgressWait *prometheus.HistogramVec
 	// ScrapeDuration measures scrape cycles per job.
 	ScrapeDuration *prometheus.HistogramVec
 	// ScrapeErrors counts scrape failures per job and reason.
@@ -69,11 +67,6 @@ func New(reg prometheus.Registerer) *Metrics {
 			Name:    "promwriter_flush_duration_seconds",
 			Help:    "Duration of remote write shard flushes (batch build + delivery incl. retries), by destination.",
 			Buckets: prometheus.ExponentialBuckets(0.001, 2, 16),
-		}, []string{"destination"}),
-		EgressWait: factory.NewHistogramVec(prometheus.HistogramOpts{
-			Name:    "promwriter_egress_wait_seconds",
-			Help:    "Duration of the egress fanout's bounded wait on congested destinations (capped by queue.max_wait), by destination.",
-			Buckets: prometheus.ExponentialBuckets(0.001, 2, 12),
 		}, []string{"destination"}),
 		ScrapeDuration: factory.NewHistogramVec(prometheus.HistogramOpts{
 			Name:    "promwriter_scrape_duration_seconds",
@@ -168,10 +161,3 @@ func (d *DestMetrics) ObserveFlushDuration(secs float64) {
 	d.m.FlushDuration.WithLabelValues(d.dest).Observe(secs)
 }
 
-// ObserveEgressWait records one bounded fanout wait (seconds).
-func (d *DestMetrics) ObserveEgressWait(secs float64) {
-	if d == nil {
-		return
-	}
-	d.m.EgressWait.WithLabelValues(d.dest).Observe(secs)
-}

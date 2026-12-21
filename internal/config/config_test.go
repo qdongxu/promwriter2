@@ -394,9 +394,6 @@ func TestExampleYAMLLoads(t *testing.T) {
 	if len(cfg.Warnings) != 0 {
 		t.Fatalf("example warnings = %v, want none (list format is canonical)", cfg.Warnings)
 	}
-	if d := time.Duration(cfg.RemoteWrite[0].Queue.MaxWait); d != time.Second {
-		t.Fatalf("remote_write[0].queue.max_wait = %v, want 1s (default)", d)
-	}
 }
 
 func TestRemoteWriteAuth(t *testing.T) {
@@ -900,7 +897,6 @@ remote_write:
     shards: 2
     queue:
       max_pending_samples: 1000
-      max_wait: 3s
   - name: backup
     url: http://b:9090/api/v1/write
     timeout: 45s
@@ -927,9 +923,6 @@ clock_check:
 	if first.Queue.MaxPendingSamples != 1000 {
 		t.Errorf("entry 0 max_pending_samples = %d, want 1000", first.Queue.MaxPendingSamples)
 	}
-	if first.Queue.MaxWait != model.Duration(3*time.Second) {
-		t.Errorf("entry 0 max_wait = %v, want 3s", first.Queue.MaxWait)
-	}
 	if second.Name != "backup" {
 		t.Errorf("entry 1 name = %q, want backup", second.Name)
 	}
@@ -938,9 +931,6 @@ clock_check:
 	}
 	if second.Batch.Samples != 500 {
 		t.Errorf("entry 1 batch.samples = %d, want 500", second.Batch.Samples)
-	}
-	if second.Queue.MaxWait != model.Duration(time.Second) {
-		t.Errorf("entry 1 max_wait = %v, want the 1s default", second.Queue.MaxWait)
 	}
 	if cfg.ClockCheck == nil || cfg.ClockCheck.Threshold != model.Duration(2*time.Minute) {
 		t.Errorf("top-level clock_check.threshold = %v, want 2m", cfg.ClockCheck.Threshold)

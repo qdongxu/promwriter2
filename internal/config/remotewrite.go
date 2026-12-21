@@ -143,13 +143,11 @@ type QueueConfig struct {
 	// absorbing very large single-scrape bursts (e.g. kube-state-metrics
 	// scale) should raise this explicitly (4 x 50000 with shards: 4).
 	MaxPendingSamples int `yaml:"max_pending_samples,omitempty"`
-	// MaxWait bounds how long a producer waits for queue space on a
-	// congested-but-healthy destination (fanout phase two): beyond it the
-	// series is dropped for that destination as queue_full (fail fast),
-	// leaving the other destinations unaffected. It bounds time the same
-	// way MaxPendingSamples bounds memory. Default 1s; the historical
-	// single-destination wait (up to the scrape timeout) is restored by
-	// raising it above scrape_timeout.
+	// MaxWait is deprecated and has no effect (v1.5.0): enqueueing is
+	// non-blocking. A full (doubled) queue drops the series for that
+	// destination immediately as queue_full, so there is no wait to
+	// bound. The field stays in the schema so old configurations keep
+	// loading; setting it produces a startup warning.
 	MaxWait model.Duration `yaml:"max_wait,omitempty"`
 }
 
@@ -221,9 +219,6 @@ func (c *RemoteWriteConfig) applyDefaults() {
 	if c.FlushOnShutdown <= 0 {
 		c.FlushOnShutdown = model.Duration(15 * time.Second)
 	}
-	if c.Queue.MaxWait <= 0 {
-		c.Queue.MaxWait = model.Duration(time.Second)
-	}
 }
 
 // applyDefaults fills the clock_check defaults. Load calls it on the
@@ -285,9 +280,6 @@ func (c *RemoteWriteConfig) validate() error {
 	}
 	if c.Queue.MaxPendingSamples < 256 {
 		return fmt.Errorf("remote_write.queue.max_pending_samples must be at least 256")
-	}
-	if c.Queue.MaxWait <= 0 {
-		return fmt.Errorf("remote_write.queue.max_wait must be positive")
 	}
 	if c.Retry.Attempts < 1 {
 		return fmt.Errorf("remote_write.retry.attempts must be at least 1")

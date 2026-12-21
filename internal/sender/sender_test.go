@@ -464,60 +464,81 @@ func TestClientRetriesExhaustedDrops(t *testing.T) {
 }
 
 func TestShardBackpressure(t *testing.T) {
-	// White-box, no worker: the queue is purely a buffer. While the breaker
-	// is closed a full queue blocks the producer (backpressure) until its
-	// context gives up or room appears — queued data is never silently
-	// evicted. With the breaker open the add fails fast.
+	// White-box, no worker: admission is a water band. The phase-one
+	// line is max_pending_samples (1x); the slow-mode line, reached only
+	// when another destination already accepted the series, is twice
+	// that (the channel is pre-allocated at the slow line). Budget-line
+	// refusals are retryable and uncounted; the drop counter is fed only
+	// by an explicit drop (the fanout's final verdict). Gate refusals
+	// (breaker open, clock gated) are final and counted in place.
 	m := newTestMetrics()
 	cfg := rwCfg("http://unused.invalid", func(c *config.RemoteWriteConfig) {
 		c.Queue.MaxPendingSamples = 4
 	})
 	dm := destMetrics(m)
 	sh := newShard(0, cfg, nil, nil, dm, testLogger())
+	if got := cap(sh.queue); got != 8 {
+		t.Fatalf("queue cap = %d, want 8 (pre-allocated at the slow line)", got)
+	}
+
+	// Phase-one line: 4 samples fit, the 5th is refused uncounted.
 	for i := 0; i < 4; i++ {
-		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-		ok := sh.add(ctx, seriesOf("bp_metric", parser.Sample{Value: float64(i), Timestamp: int64(i)}))
-		cancel()
-		if !ok {
-			t.Fatalf("add %d: must be accepted", i)
+		if a, g := sh.tryAdd(seriesOf("bp_metric", parser.Sample{Value: float64(i), Timestamp: int64(i)})); !a || g {
+			t.Fatalf("tryAdd %d: must be accepted within the phase-one line", i)
 		}
 	}
-	if len(sh.queue) != 4 {
-		t.Fatalf("queue len = %d, want 4 (budget)", len(sh.queue))
+	if a, g := sh.tryAdd(seriesOf("bp_metric", parser.Sample{Value: 99, Timestamp: 99})); a || g {
+		t.Fatalf("tryAdd past the phase-one line must be refused as retryable")
 	}
+	if n := testutil.ToFloat64(m.DroppedSamples.WithLabelValues("d", "queue_full")); n != 0 {
+		t.Errorf("queue_full counted %v on a retryable refusal, want 0", n)
+	}
+	if sh.hasRoom() {
+		t.Error("hasRoom must be false while pending is at the phase-one line")
+	}
+
+	// Slow-mode line (reached only when another destination already
+	// accepted): samples 5-8 fit, the 9th is refused uncounted, and the
+	// explicit drop is the only counting point.
+	for i := 4; i < 8; i++ {
+		if a, g := sh.tryAddSlow(seriesOf("bp_metric", parser.Sample{Value: float64(i), Timestamp: int64(i)})); !a || g {
+			t.Fatalf("tryAddSlow %d: must be accepted within the slow line", i)
+		}
+	}
+	if len(sh.queue) != 8 {
+		t.Fatalf("queue len = %d, want 8 (slow line)", len(sh.queue))
+	}
+	start := time.Now()
+	if a, g := sh.tryAddSlow(seriesOf("bp_metric", parser.Sample{Value: 100, Timestamp: 100})); a || g {
+		t.Fatalf("tryAddSlow past the slow line must be refused as retryable")
+	}
+	if elapsed := time.Since(start); elapsed > 10*time.Millisecond {
+		t.Errorf("tryAddSlow took %v; it must refuse instantly, not wait", elapsed)
+	}
+	if n := testutil.ToFloat64(m.DroppedSamples.WithLabelValues("d", "queue_full")); n != 0 {
+		t.Errorf("queue_full counted %v on a retryable refusal, want 0", n)
+	}
+	sh.drop(seriesOf("bp_metric", parser.Sample{Value: 100, Timestamp: 100}))
+	if n := testutil.ToFloat64(m.DroppedSamples.WithLabelValues("d", "queue_full")); n != 1 {
+		t.Errorf("queue_full dropped = %v, want 1 (the explicit drop is the only counting point)", n)
+	}
+
 	sh.updateQueueGauge()
-	if n := testutil.ToFloat64(m.ShardQueueLength.WithLabelValues("d", "0")); n != 4 {
-		t.Errorf("shard queue length = %v, want 4", n)
+	if n := testutil.ToFloat64(m.ShardQueueLength.WithLabelValues("d", "0")); n != 8 {
+		t.Errorf("shard queue length = %v, want 8", n)
 	}
 	if n := testutil.ToFloat64(m.BreakerOpen.WithLabelValues("d", "0")); n != 0 {
 		t.Errorf("breaker open = %v, want 0 (closed)", n)
 	}
 
-	// Queue full, breaker closed: the producer waits, then gives up on ctx
-	// cancellation and the drop is counted queue_full.
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
-	defer cancel()
-	start := time.Now()
-	if sh.add(ctx, seriesOf("bp_metric", parser.Sample{Value: 99, Timestamp: 99})) {
-		t.Fatalf("add past budget with no worker must fail after waiting")
-	}
-	if elapsed := time.Since(start); elapsed < 40*time.Millisecond {
-		t.Errorf("add returned after %v; it must have waited for the worker, not dropped instantly", elapsed)
-	}
-	if n := testutil.ToFloat64(m.DroppedSamples.WithLabelValues("d", "queue_full")); n != 1 {
-		t.Errorf("queue_full dropped = %v, want 1", n)
-	}
-
-	// Breaker open (environment error): fail fast, no waiting. The state is
-	// mirrored into the promwriter_shard_breaker_open gauge.
+	// Breaker open (environment error): the gate refusal is final and
+	// counted in place; the state is mirrored into the gauge.
 	sh.setBreaker(true)
 	if n := testutil.ToFloat64(m.BreakerOpen.WithLabelValues("d", "0")); n != 1 {
 		t.Errorf("breaker open = %v, want 1 (open)", n)
 	}
-	ctx2, cancel2 := context.WithTimeout(context.Background(), 50*time.Millisecond)
-	defer cancel2()
-	if sh.add(ctx2, seriesOf("bp_metric", parser.Sample{Value: 100, Timestamp: 100})) {
-		t.Fatalf("add with breaker open must be dropped immediately")
+	if a, g := sh.tryAdd(seriesOf("bp_metric", parser.Sample{Value: 101, Timestamp: 101})); a || !g {
+		t.Fatalf("tryAdd with breaker open must be a final gate refusal")
 	}
 	if n := testutil.ToFloat64(m.DroppedSamples.WithLabelValues("d", "breaker_open")); n != 1 {
 		t.Errorf("breaker_open dropped = %v, want 1", n)
@@ -673,9 +694,11 @@ func TestClient4xxDropReasons(t *testing.T) {
 }
 
 func TestShardTryAdd(t *testing.T) {
-	// The three tryAdd outcomes the egress fanout depends on: budget
-	// available (accepted, no count), queue full (congested, no count),
-	// breaker open or clock gated (refused, counted exactly once there).
+	// The tryAdd outcomes the egress fanout depends on: accepted within
+	// the phase-one line (no count); past the phase-one line or the slow
+	// line (retryable refusal, uncounted — the fanout decides the final
+	// verdict and counts via drop); a gate refusal (breaker open or
+	// clock gated) is final and counted exactly once in place.
 	m := newTestMetrics()
 	cfg := rwCfg("http://unused.invalid", func(c *config.RemoteWriteConfig) {
 		c.Queue.MaxPendingSamples = 1
@@ -683,33 +706,59 @@ func TestShardTryAdd(t *testing.T) {
 	dm := destMetrics(m)
 	client := NewClient(cfg.URL, nil, time.Second, 1, time.Millisecond, 5*time.Millisecond, dm, testLogger())
 	sh := newShard(0, cfg, client, nil, dm, testLogger())
-
-	// Budget available: accepted, not congested.
-	s1 := seriesOf("ta", parser.Sample{Value: 1, Timestamp: 1})
-	if accepted, congested := sh.tryAdd(s1); !accepted || congested {
-		t.Fatalf("tryAdd = %v/%v, want accepted/not congested", accepted, congested)
+	if got := cap(sh.queue); got != 2*cfg.Queue.MaxPendingSamples {
+		t.Fatalf("queue cap = %d, want %d (pre-allocated at the slow line)", got, 2*cfg.Queue.MaxPendingSamples)
 	}
 
-	// Queue full (no worker draining): congested — retryable, uncounted.
+	// Phase-one line (1 x max_pending_samples): accepted.
+	s1 := seriesOf("ta", parser.Sample{Value: 1, Timestamp: 1})
+	if a, g := sh.tryAdd(s1); !a || g {
+		t.Fatalf("tryAdd must accept within the phase-one line")
+	}
+
+	// Past the phase-one line: retryable refusal, uncounted.
 	s2 := seriesOf("ta", parser.Sample{Value: 2, Timestamp: 2})
-	if accepted, congested := sh.tryAdd(s2); accepted || !congested {
-		t.Fatalf("tryAdd = %v/%v, want refused/congested", accepted, congested)
+	if a, g := sh.tryAdd(s2); a || g {
+		t.Fatalf("tryAdd past the phase-one line must be a retryable refusal")
 	}
 	if n := testutil.ToFloat64(m.DroppedSamples.WithLabelValues("d", "queue_full")); n != 0 {
-		t.Errorf("queue_full counted %v on tryAdd, want 0 (counting happens on the bounded wait giving up)", n)
+		t.Errorf("queue_full counted %v on a retryable refusal, want 0", n)
+	}
+	if sh.hasRoom() {
+		t.Error("hasRoom must be false at the phase-one line")
 	}
 
-	// Breaker open: refused, non-congested, counted breaker_open.
-	sh.setBreaker(true)
+	// Slow line (2 x max_pending_samples), reached only when another
+	// destination already accepted: accepted once, then retryable again.
+	if a, g := sh.tryAddSlow(s2); !a || g {
+		t.Fatalf("tryAddSlow must accept within the slow line")
+	}
 	s3 := seriesOf("ta", parser.Sample{Value: 3, Timestamp: 3})
-	if accepted, congested := sh.tryAdd(s3); accepted || congested {
-		t.Fatalf("tryAdd = %v/%v, want refused/not congested with breaker open", accepted, congested)
+	if a, g := sh.tryAddSlow(s3); a || g {
+		t.Fatalf("tryAddSlow past the slow line must be a retryable refusal")
+	}
+	if n := testutil.ToFloat64(m.DroppedSamples.WithLabelValues("d", "queue_full")); n != 0 {
+		t.Errorf("queue_full counted %v on a retryable refusal, want 0", n)
+	}
+
+	// The fanout's final verdict: the explicit drop is the only
+	// queue_full counting point.
+	sh.drop(s3)
+	if n := testutil.ToFloat64(m.DroppedSamples.WithLabelValues("d", "queue_full")); n != 1 {
+		t.Errorf("queue_full dropped = %v, want 1 (the explicit drop is the only counting point)", n)
+	}
+
+	// Breaker open: final gate refusal, counted in place.
+	sh.setBreaker(true)
+	s4 := seriesOf("ta", parser.Sample{Value: 4, Timestamp: 4})
+	if a, g := sh.tryAdd(s4); a || !g {
+		t.Fatalf("tryAdd with breaker open must be a final gate refusal")
 	}
 	if n := testutil.ToFloat64(m.DroppedSamples.WithLabelValues("d", "breaker_open")); n != 1 {
 		t.Errorf("breaker_open counted %v, want 1", n)
 	}
 
-	// Clock gate closed: refused, non-congested, counted clock_skew.
+	// Clock gate closed: final gate refusal, counted in place.
 	mon, err := NewClockMonitor([]*config.RemoteWriteConfig{cfg}, clockCfg(time.Minute, time.Second), testLogger())
 	if err != nil {
 		t.Fatalf("NewClockMonitor: %v", err)
@@ -717,8 +766,8 @@ func TestShardTryAdd(t *testing.T) {
 	t.Cleanup(mon.cancel)
 	mon.allow.Store(false)
 	sh2 := newShard(1, cfg, client, mon, dm, testLogger())
-	if accepted, congested := sh2.tryAdd(s1); accepted || congested {
-		t.Fatalf("tryAdd = %v/%v, want refused/not congested with the gate closed", accepted, congested)
+	if a, g := sh2.tryAdd(s1); a || !g {
+		t.Fatalf("tryAdd with the gate closed must be a final gate refusal")
 	}
 	if n := testutil.ToFloat64(m.DroppedSamples.WithLabelValues("d", "clock_skew")); n != 1 {
 		t.Errorf("clock_skew counted %v, want 1", n)
