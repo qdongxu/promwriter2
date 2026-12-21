@@ -80,12 +80,6 @@ func LoadBytes(data []byte) (*Config, error) {
 		return nil, fmt.Errorf("remote_write: must be a list of destination mappings or a single mapping")
 	}
 
-	for _, rw := range cfg.RemoteWrite {
-		if rw.Queue.MaxWait > 0 {
-			cfg.Warnings = append(cfg.Warnings, fmt.Sprintf("remote_write %q: queue.max_wait is deprecated and has no effect; enqueueing is non-blocking", rw.Name))
-		}
-	}
-
 	if raw.ClockCheck != nil {
 		clk, err := decodeClockCheck(raw.ClockCheck)
 		if err != nil {

@@ -143,12 +143,6 @@ type QueueConfig struct {
 	// absorbing very large single-scrape bursts (e.g. kube-state-metrics
 	// scale) should raise this explicitly (4 x 50000 with shards: 4).
 	MaxPendingSamples int `yaml:"max_pending_samples,omitempty"`
-	// MaxWait is deprecated and has no effect (v1.5.0): enqueueing is
-	// non-blocking. A full (doubled) queue drops the series for that
-	// destination immediately as queue_full, so there is no wait to
-	// bound. The field stays in the schema so old configurations keep
-	// loading; setting it produces a startup warning.
-	MaxWait model.Duration `yaml:"max_wait,omitempty"`
 }
 
 // BatchConfig controls batch flushing.

@@ -89,7 +89,7 @@ func (f *Fanout) Add(ctx context.Context, series parser.Series) bool {
 
 每个目的地为独立的 `sender.Sender` 实例：独立分片队列（按 label hash 路由，保持每系列顺序；容量为 `queue.max_pending_samples` 的两倍——非阻塞出口下队列是唯一吸收层，双倍预算给慢排水目的地头部空间）、独立熔断器、独立 `Client`（认证独立解析）、独立 `Batcher`。时钟门控为全局单例：全部 `Sender` 读取同一 `ClockMonitor` 的门控状态（第 7 节）。sink 代码不变（仍持有单一 `Egress` 字段）；`buildPipeline` 构造 `Fanout` 并注入 sink。
 
-语义保证（v1.5.0 定稿）：入队对每个目的地一次非阻塞尝试——健康目的地瞬时接纳；双倍队列预算尽的目的地立刻丢弃本条并计 `queue_full{destination}`，不影响其余目的地，也不占用任何等待时间。任何形式的入队等待（v1.4.1 两阶段有界等待与其后的并发等待版）均被 3M 停顿实测否定：等待发生在共享的抓取 flush 路径内，慢目的地的等待拖慢流式解析、拉长整轮，快目的地同样受损（快者每轮送达仅约 2%，见 §11 实施记录）。`queue.max_wait` 弃用（加载时告警）；扇出对每个 series 顺序执行，目的地内的系列顺序保持（RW2 要求）。
+语义保证（v1.5.0 定稿）：入队对每个目的地一次非阻塞尝试——健康目的地瞬时接纳；双倍队列预算尽的目的地立刻丢弃本条并计 `queue_full{destination}`，不影响其余目的地，也不占用任何等待时间。任何形式的入队等待（v1.4.1 两阶段有界等待与其后的并发等待版）均被 3M 停顿实测否定：等待发生在共享的抓取 flush 路径内，慢目的地的等待拖慢流式解析、拉长整轮，快目的地同样受损（快者每轮送达仅约 2%，见 §11 实施记录）。`queue.max_wait` 已移除（含该键的旧配置将加载失败，需删除该行）；扇出对每个 series 顺序执行，目的地内的系列顺序保持（RW2 要求）。
 
 时钟旁路（内置 promwriter-clock 作业的出口）不经扇出合并：各目的地的 `ClockLane` 为同步发送，时钟作业的 flush 顺序调用各 lane 的 `Add`，受抓取上下文界定（现有语义，目的地数量建议 ≤ 4）。
 
@@ -232,7 +232,6 @@ remote_write:
     # 全部沿用现有字段与语义，每条目独立生效。
     queue:
       max_pending_samples: 10000   # 每分片正常准入线；慢模式（别处有宿主时）放开至 2×（chan 按双倍预建）
-      # max_wait 已弃用（v1.5.0）：无效果——等待仅存在于无宿主背压路径且由本轮 scrape_timeout 剩余预算界定；字段保留解析并告警
   - name: prom-b
     url: http://prom-b:9090/api/v1/write
 ```
@@ -243,12 +242,11 @@ remote_write:
 | --- | --- | --- | --- |
 | `name` | 每条目 | `rw-<序号>` | 目的地标识，用于指标 `destination` 标签、日志与告警 |
 | `queue.max_pending_samples` | 每条目 | 10000/分片 | 每分片正常准入线（1×）；被拒且别处已有宿主时放开至慢线 2×（chan 预建 2× 槽位，容量 2×10000=2 万样本）；快目的地永远只用 1× |
-| `queue.max_wait` | 每条目 | （弃用） | v1.5.0 起无效果：等待仅存在于无宿主背压路径，由本轮剩余预算（scrape_timeout）界定，与该字段无关。字段保留解析（旧配置可加载），设置时启动告警 |
 | `shards` | 每条目 | 1 | 每目的地分片队列数（series 按标签哈希固定路由）；单分片同一时刻仅一个在途请求，排水吞吐 ≈ shards × batch.samples ÷ 单请求延迟；集群级目标（kubernetes/cAdvisor）或高延迟接收端配 4 |
 | `clock_check.*` | 顶层 | 同现值 | 全局时钟检查（enabled/threshold/interval/labels/relabel），语义见第 7 节 |
 | 其余字段 | 每条目 | 与现单目的地配置一致 | 每条目独立生效，语义与现状相同 |
 
-`queue.max_pending_samples` 是唯一的吸收预算：正常准入线 1×，慢模式（别处已有宿主）放开至 2×；慢线尽即显式弃置该目的地本条（fail fast），有宿主路径生产者零等待。全部目的地正常线满时背压节流，上限为本轮剩余预算。`queue.max_wait` 已弃用并保留解析告警。
+`queue.max_pending_samples` 是唯一的吸收预算：正常准入线 1×，慢模式（别处已有宿主）放开至 2×；慢线尽即显式弃置该目的地本条（fail fast），有宿主路径生产者零等待。全部目的地正常线满时背压节流，上限为本轮剩余预算。`queue.max_wait` 已移除（含该键的旧配置将加载失败，需删除该行）。
 
 ### 4.3 向后兼容
 
@@ -258,7 +256,7 @@ remote_write:
 2. 嵌套的 `clock_check` 提升为顶层键；顶层与嵌套同时存在时报错。
 3. 启动与 reload 时输出 deprecation 警告。
 
-新列表格式与 Prometheus 上游 `remote_write` 的数组形式一致。v1.4.1 曾引入两阶段有界等待（`max_wait`），v1.5.0 定稿为水位带语义并弃用该字段（有宿主立即弃、无宿主背压由轮预算界定）。
+新列表格式与 Prometheus 上游 `remote_write` 的数组形式一致。v1.4.1 曾引入两阶段有界等待（`max_wait`），v1.5.0 定稿为水位带语义并移除该字段（有宿主立即弃、无宿主背压由轮预算界定；含 `queue.max_wait` 键的旧配置将加载失败，需删除该行）。
 
 ### 4.4 校验规则
 
@@ -377,11 +375,11 @@ v1.5.0 定稿水位带：等待仅存在于无宿主背压路径且由轮预算�
 | 4 | 时钟检查轮询探测：`ClockMonitor` 持 N 个探测 client 轮转探测、单周期任一成功即有效、连续 2 个失败周期进入 UNKNOWN、`ClockLane` 扇出 | `internal/sender`（clock.go、lane.go）、`main.go` |
 | 5 | 文档与示例：README、design.md 第 4.7/9 节、promwriter_example.yml、RELEASE_NOTES（含 `clock_check` 位置迁移与指标 schema 变更） | docs 与示例 |
 
-阶段 1–2 完成后即具备完整的多目的地高可用能力（时钟检查在阶段 4 前为单探测点中间态）。扇出语义的演进：v1.4.1 两阶段有界等待（max_wait 1s）→ 并发等待（无宿主随轮预算、首接纳后封顶）→ 纯非阻塞双倍队列（run14/15 实测：快目的地突发期丢 60-71%）→ v1.5.0 定稿水位带（有宿主立即弃、无宿主背压轮预算界定；max_wait 弃用、egress_wait 不引入、fanout_concurrent.go 删除）。
+阶段 1–2 完成后即具备完整的多目的地高可用能力（时钟检查在阶段 4 前为单探测点中间态）。扇出语义的演进：v1.4.1 两阶段有界等待（max_wait 1s）→ 并发等待（无宿主随轮预算、首接纳后封顶）→ 纯非阻塞双倍队列（run14/15 实测：快目的地突发期丢 60-71%）→ v1.5.0 定稿水位带（有宿主立即弃、无宿主背压轮预算界定；max_wait 移除、egress_wait 不引入、fanout_concurrent.go 删除）。
 
 ## 12. 测试策略
 
-1. config 单测：列表与旧映射两种格式解析、`name` 缺省展开、`max_wait` 弃用告警、嵌套 `clock_check` 的提升与冲突报错、校验规则的每一条错误分支（name 重复、url 重复、条目内出现 clock_check）。
+1. config 单测：列表与旧映射两种格式解析、`name` 缺省展开、嵌套 `clock_check` 的提升与冲突报错、校验规则的每一条错误分支（name 重复、url 重复、条目内出现 clock_check）。
 2. shard 单测：tryAdd/tryAddSlow 双值语义（(accepted, gateClosed)：正常线/慢线入队；预算拒不计数可重试；门控拒收就地计数终局）；hasRoom 探测不计数；drop(series) 为 queue_full 唯一计数点；chan 容量为 2×max_pending_samples 预建、正常准入线为 1×。
 3. Fanout 单测：阶段一每目的地恰一次 TryAdd；有宿主被拒者恰一次慢线重试、仍拒显式弃置恰一次计数；无宿主背压到腾位恢复/到点全弃置；无截止点 ctx 立即弃置零等待；门控拒收不再重试不重复计数；返回值为逻辑与。
 4. ClockMonitor 单测：轮询探测（A 失败 B 成功 → 门控开、偏差取 B 读数；连续 2 个周期全部失败 → 门控关）；轮转起点逐周期移动；探测使用各条目认证。
