@@ -105,7 +105,7 @@ internal/
   parser/      内建流式行解析器（text / OpenMetrics）
   relabel/     labels ⇄ VM prompb.Label 转换 + relabel 结果 LRU 缓存
   sink/        appender（honor 合并、VM metric relabel、limits、
-               水位线微批、staleness 跟踪）
+               水位线微批）
   sender/      RW2 发送：多目的地扇出（两阶段 fanout）、每目的地
                shard 队列/背压/熔断、批构建（symbol 表）、
                HTTP 客户端（重试矩阵）、时钟探测旁路（lane）

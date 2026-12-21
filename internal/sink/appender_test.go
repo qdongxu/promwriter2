@@ -4,19 +4,18 @@ import (
 	"context"
 	"io"
 	"log/slog"
-	"math"
 	"net/http"
 	"net/http/httptest"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/VictoriaMetrics/VictoriaMetrics/lib/promrelabel"
 	"github.com/golang/snappy"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/prometheus/model/labels"
-	"github.com/VictoriaMetrics/VictoriaMetrics/lib/promrelabel"
 	writev2 "github.com/prometheus/prometheus/prompb/io/prometheus/write/v2"
 
 	"promwriter/internal/config"
@@ -142,8 +141,8 @@ func newEnv(t *testing.T) *testEnv {
 			FlushInterval: model.Duration(5 * time.Second),
 			FlushJitter:   0,
 		},
-		Retry:          config.RetryConfig{Attempts: 1, MinBackoff: model.Duration(time.Millisecond), MaxBackoff: model.Duration(2 * time.Millisecond)},
-		Timeout:        model.Duration(30 * time.Second),
+		Retry:           config.RetryConfig{Attempts: 1, MinBackoff: model.Duration(time.Millisecond), MaxBackoff: model.Duration(2 * time.Millisecond)},
+		Timeout:         model.Duration(30 * time.Second),
 		FlushOnShutdown: model.Duration(5 * time.Second),
 	}
 	s, err := sender.New(cfg, nil, metrics, slog.New(slog.NewTextHandler(io.Discard, nil)))
@@ -170,7 +169,6 @@ func baseParams() AppenderParams {
 		HonorTimestamps: true,
 		ScrapeStartTS:   1700000000000,
 		RelabelCache:    relabel.NewCache(100),
-		Tracker:         NewSeriesTracker(),
 	}
 }
 
@@ -299,8 +297,8 @@ func TestAppendExternalLabels(t *testing.T) {
 	metrics := observation.New(reg)
 	cfg := &config.RemoteWriteConfig{
 		URL: cap.srv.URL, Shards: 1, Queue: config.QueueConfig{MaxPendingSamples: 100},
-		Batch:  config.BatchConfig{Samples: 1, Bytes: 1 << 30, FlushInterval: model.Duration(5 * time.Second)},
-		Retry:  config.RetryConfig{Attempts: 1},
+		Batch:   config.BatchConfig{Samples: 1, Bytes: 1 << 30, FlushInterval: model.Duration(5 * time.Second)},
+		Retry:   config.RetryConfig{Attempts: 1},
 		Timeout: model.Duration(30 * time.Second),
 	}
 	s, _ := sender.New(cfg, nil, metrics, slog.New(slog.NewTextHandler(io.Discard, nil)))
@@ -367,122 +365,6 @@ func TestRollbackDropsTailAndCounts(t *testing.T) {
 	// After rollback the appender must reject further appends.
 	if err := app.OnSample(lb("__name__", "m_c"), 3, 1, true, nil); err == nil {
 		t.Error("post-rollback append must be rejected")
-	}
-}
-
-func TestCommitStalenessDiff(t *testing.T) {
-	e := newEnv(t)
-	defer e.close(t)
-
-	p := baseParams()
-	app := e.sink.NewAppender(context.Background(), p)
-	// No explicit timestamps: these series participate in staleness diffing.
-	_ = app.OnSample(lb("__name__", "m_a", "l", "1"), 1, 1700000000000, false, nil)
-	_ = app.OnSample(lb("__name__", "m_b"), 2, 1700000000000, false, nil)
-	app.Commit()
-
-	// Next scrape drops m_a: a StaleNaN must be emitted for it.
-	app2 := e.sink.NewAppender(context.Background(), p)
-	_ = app2.OnSample(lb("__name__", "m_b"), 3, 1700000005000, false, nil)
-	app2.Commit()
-
-	// Poll until both the original sample and the staleness marker have been
-	// delivered for the series (they may travel in different requests).
-	const staleBits = 0x7ff0000000000002
-	var sawOriginal, sawMarker bool
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) && !(sawOriginal && sawMarker) {
-		sawOriginal, sawMarker = false, false
-		for _, req := range e.capture.all() {
-			for _, ts := range req.Timeseries {
-				var sb labels.ScratchBuilder
-				got, _ := ts.ToLabels(&sb, req.Symbols)
-				if labels.Equal(got, lb("__name__", "m_a", "l", "1", "job", "j1", "instance", "i1")) {
-					for _, s := range ts.Samples {
-						if s.Value == 1 {
-							sawOriginal = true
-						}
-						if math.Float64bits(s.Value) == staleBits {
-							sawMarker = true
-						}
-					}
-				}
-			}
-		}
-		if !(sawOriginal && sawMarker) {
-			time.Sleep(2 * time.Millisecond)
-		}
-	}
-	if !sawOriginal {
-		t.Fatal("original sample not delivered")
-	}
-	if !sawMarker {
-		t.Fatal("staleness marker not delivered")
-	}
-
-	// Series-added stat.
-	if st := app2.Stats(); st.SeriesAdded != 0 {
-		t.Errorf("series_added = %d, want 0 (m_b already known)", st.SeriesAdded)
-	}
-}
-
-func TestCommitNoStalenessForExplicitTSSeries(t *testing.T) {
-	e := newEnv(t)
-	defer e.close(t)
-
-	// Default: series carrying explicit timestamps are not staleness-marked.
-	p := baseParams() // HonorTimestamps=true, samples carry explicit TS
-	app := e.sink.NewAppender(context.Background(), p)
-	_ = app.OnSample(lb("__name__", "m_explicit"), 1, 1700000000000, true, nil)
-	app.Commit()
-
-	app2 := e.sink.NewAppender(context.Background(), p)
-	_ = app2.OnSample(lb("__name__", "m_other"), 2, 1700000005000, true, nil)
-	app2.Commit()
-
-	// Wait for the surviving series to land, then check the diffed one was
-	// not staleness-marked (explicit TS, tracking disabled).
-	waitTS(t, e.capture, lb("__name__", "m_other", "job", "j1", "instance", "i1"))
-	for _, req := range e.capture.all() {
-		for _, ts := range req.Timeseries {
-			var sb labels.ScratchBuilder
-			got, _ := ts.ToLabels(&sb, req.Symbols)
-			if got.Get("__name__") == "m_explicit" && len(ts.Samples) > 1 {
-				t.Errorf("explicit-TS series should not get staleness marker")
-			}
-		}
-	}
-
-	// With TrackTimestampsStaleness it is marked.
-	e2 := newEnv(t)
-	defer e2.close(t)
-	p2 := baseParams()
-	p2.TrackTimestampsStaleness = true
-	a1 := e2.sink.NewAppender(context.Background(), p2)
-	_ = a1.OnSample(lb("__name__", "m_explicit"), 1, 1700000000000, true, nil)
-	a1.Commit()
-	a2 := e2.sink.NewAppender(context.Background(), p2)
-	_ = a2.OnSample(lb("__name__", "m_other"), 2, 1700000005000, true, nil)
-	a2.Commit()
-
-	// Wait for the survivor, then scan for the staleness marker.
-	waitTS(t, e2.capture, lb("__name__", "m_other", "job", "j1", "instance", "i1"))
-	marked := false
-	for _, req := range e2.capture.all() {
-		for _, ts := range req.Timeseries {
-			var sb labels.ScratchBuilder
-			got, _ := ts.ToLabels(&sb, req.Symbols)
-			if got.Get("__name__") == "m_explicit" {
-				for _, s := range ts.Samples {
-					if math.Float64bits(s.Value) == 0x7ff0000000000002 {
-						marked = true
-					}
-				}
-			}
-		}
-	}
-	if !marked {
-		t.Error("TrackTimestampsStaleness must mark explicit-TS series")
 	}
 }
 

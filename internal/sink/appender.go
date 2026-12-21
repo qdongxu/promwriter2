@@ -1,7 +1,7 @@
 // Package sink turns raw scraped samples into final series and hands them to
 // the remote write sender. It owns the per-scrape appender: target-label
 // merging (honor semantics), VM metric relabeling, label/sample limits,
-// external labels, watermark flushing, and staleness tracking.
+// external labels, and watermark flushing.
 package sink
 
 import (
@@ -42,17 +42,15 @@ type Limits struct {
 
 // AppenderParams configures one scrape's appender.
 type AppenderParams struct {
-	Target                   labels.Labels
-	TargetFP                 uint64
-	JobName                  string
-	HonorLabels              bool
-	HonorTimestamps          bool
-	TrackTimestampsStaleness bool
-	ScrapeStartTS            int64
-	Limits                   Limits
-	MetricRelabel            *promrelabel.ParsedConfigs
-	RelabelCache             *relabel.Cache
-	Tracker                  *SeriesTracker
+	Target          labels.Labels
+	TargetFP        uint64
+	JobName         string
+	HonorLabels     bool
+	HonorTimestamps bool
+	ScrapeStartTS   int64
+	Limits          Limits
+	MetricRelabel   *promrelabel.ParsedConfigs
+	RelabelCache    *relabel.Cache
 }
 
 // Egress is a sink's delivery boundary, implemented by the queued and
@@ -93,10 +91,8 @@ type Appender struct {
 	nSample int
 	nSeries int
 
-	meta    map[string]parser.Metadata
-	stats   Stats
-	cur     map[uint64]trackedSeries // series seen in this scrape
-	tracker *SeriesTracker
+	meta  map[string]parser.Metadata
+	stats Stats
 
 	builder labels.Builder
 	vmBuf   []vmprompb.Label
@@ -113,8 +109,6 @@ func (s *Sink) NewAppender(ctx context.Context, p AppenderParams) *Appender {
 		dataCtx: ctx,
 		batch:   map[uint64][]*batchEntry{},
 		meta:    map[string]parser.Metadata{},
-		cur:     map[uint64]trackedSeries{},
-		tracker: p.Tracker,
 	}
 }
 
@@ -165,9 +159,6 @@ func (a *Appender) Append(lset labels.Labels, v float64, ts int64, hasTS bool, e
 	}
 
 	h := final.Hash()
-	if _, tracked := a.cur[h]; !tracked {
-		a.cur[h] = trackedSeries{labels: final, explicitTS: hasTS}
-	}
 	var entry *batchEntry
 	entries := a.batch[h]
 	for _, e := range entries {
@@ -180,6 +171,7 @@ func (a *Appender) Append(lset labels.Labels, v float64, ts int64, hasTS bool, e
 		entry = &batchEntry{labels: final}
 		a.batch[h] = append(entries, entry)
 		a.nSeries++
+		a.stats.SeriesAdded++
 	}
 	entry.samples = append(entry.samples, parser.Sample{Value: v, Timestamp: ts})
 	if ex != nil {
@@ -349,36 +341,18 @@ func (a *Appender) familyMetadata(lset labels.Labels) *parser.Metadata {
 	return nil
 }
 
-// Commit completes a successful scrape: flush the tail, emit staleness
-// markers for series that disappeared, and swap the tracker.
+// Commit completes a successful scrape by flushing the micro-batch tail.
+// SeriesAdded is counted in Append when a new batch entry is created
+// (distinct series this scrape; watermark re-creation may recount).
 func (a *Appender) Commit() {
 	if a.finished {
 		return
 	}
 	a.finished = true
 	a.flush()
-
-	if a.tracker != nil {
-		added := 0
-		for h, prev := range a.tracker.series {
-			if _, ok := a.cur[h]; !ok {
-				if !prev.explicitTS || a.params.TrackTimestampsStaleness {
-					a.sink.Emit(a.dataCtx, prev.labels, StaleNaN, a.params.ScrapeStartTS)
-				}
-			}
-		}
-		for h := range a.cur {
-			if _, ok := a.tracker.series[h]; !ok {
-				added++
-			}
-		}
-		a.stats.SeriesAdded = added
-		a.tracker.replace(a.cur)
-	}
 }
 
-// Rollback aborts a failed scrape: drops and counts the un-flushed tail;
-// the tracker still diffs against the last successful scrape.
+// Rollback aborts a failed scrape: drops and counts the un-flushed tail.
 func (a *Appender) Rollback() {
 	if a.finished {
 		return
@@ -389,16 +363,14 @@ func (a *Appender) Rollback() {
 		a.sink.metrics.DroppedSamples.WithLabelValues(observation.DestNone, "scrape_rollback").Add(float64(a.nSample))
 	}
 	a.batch = nil
-	a.cur = nil
 }
 
 // Stats returns the scrape counters.
 func (a *Appender) Stats() Stats { return a.stats }
 
 // Emit sends one sample directly, bypassing relabeling and limits (health
-// samples, staleness markers); external labels still apply. ctx bounds the
-// backpressure wait; pass a long-lived ctx for samples that must survive a
-// failed scrape (up=0).
+// samples); external labels still apply. ctx bounds the backpressure wait;
+// pass a long-lived ctx for samples that must survive a failed scrape (up=0).
 func (s *Sink) Emit(ctx context.Context, lset labels.Labels, v float64, ts int64) {
 	final := lset
 	if s.externalLabels.Len() > 0 {

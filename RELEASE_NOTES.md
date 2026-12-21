@@ -11,7 +11,6 @@ promwriter 从上游 Prometheus exporter 抓取指标，经标签重写后用 Re
 - 每个目标带独立 jitter 打散抓取时刻，避免周期性请求洪峰。
 - 支持 VictoriaMetrics 扩展 relabel 规则（if 条件、多行正则、replace_all 等），在 target 与 metric 两层生效。
 - external_labels 自动注入所有指标，已有标签不被覆盖。
-- 目标消失时发送 staleness 标记，远端对应序列及时归零。
 - 推送为 Remote Write 2.0 协议，多目的地扇出（remote_write 为目的地列表），每个目的地独立 shard 并行，同一 series 严格保序。
 - 推送超时、批量大小、抓取打散、推送并发、扇出等待上界均可在配置中调整。
 - 远端健康时队列吸收突发并以背压放慢抓取；远端故障时熔断快速丢弃不积压，探测恢复后自动闭合；多目的地间相互隔离，单个接收端故障或拥塞不影响其余目的地收数。
@@ -35,6 +34,19 @@ promwriter 从上游 Prometheus exporter 抓取指标，经标签重写后用 Re
 浏览器访问 http://localhost:9199/metrics 可查看 promwriter 自身的运行指标。
 
 ## 发布历史
+
+- **v1.5.0（未发布）：移除 staleness 标记**
+
+  删除 staleness diff 全链路（sink 的 tracker 与 StaleNaN、loop/pool 的停机与目标删除标记路径）。
+
+  **动机**：本轮已见集合（staleness diff 的本轮 series 集合）随每目标 series 基数线性增长且不受背压约束。3,000,000 series 双目的地实测：RSS 1.45GB，其中该集合占 1.29GB（每 series 约 450B）；移除后抓取侧内存回到有界。
+
+  - series 消失（目标删除、label 变化、指标下线）时不再发送 StaleNaN：查询侧回退 lookback-delta（Prometheus 默认 5 分钟）——图上平线拖尾至多 5 分钟后消失，`absent()` 类告警至多晚 5 分钟。
+  - `scrape_series_added` 语义从"相对上轮新增 series 数"改为"本轮出现的 distinct series 数"（水位线分块后同轮重现会重复计数）。
+  - `track_timestamps_staleness` 配置字段仍被解析但无效果（字段属于内嵌的 Prometheus scrape 配置结构）。
+  - 停机与 reload 不再有 staleness 标记路径；up=0 健康上报与终态 flush 不变。
+
+  **实测（3,000,000 series 双目的地，同 v1.4.1 大批次场景）**：RSS 1.45GB → 188MB 稳态（25MB 起步、183MB 于第二轮到位）；每轮 3,000,005 样本全量送达双目的地，约 70 请求/轮（~43,000 样本/请求）；首轮 25s 超时丢尾 398 样本（scrape_rollback，v1.4.1 为 1,362），稳态零丢弃。
 
 - **v1.4.1（2026-12-18）：默认内存画像收紧**
 

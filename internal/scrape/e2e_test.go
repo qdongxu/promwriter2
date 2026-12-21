@@ -8,13 +8,12 @@ package scrape
 // shards) → receiver (httptest RW2 endpoint).
 //
 // Assertions cover the real wire payload (labels, values, metadata),
-// up/health series, staleness markers on target removal, and clean shutdown.
+// up/health series, and clean shutdown.
 
 import (
 	"context"
 	"io"
 	"log/slog"
-	"math"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -176,9 +175,9 @@ func TestE2EFullChain(t *testing.T) {
 	// Pool with a fast interval.
 	sc := &config.ScrapeConfig{
 		ScrapeConfig: promconfig.ScrapeConfig{
-			JobName:        "e2e",
-			ScrapeInterval: model.Duration(200 * time.Millisecond),
-			ScrapeTimeout:  model.Duration(150 * time.Millisecond),
+			JobName:           "e2e",
+			ScrapeInterval:    model.Duration(200 * time.Millisecond),
+			ScrapeTimeout:     model.Duration(150 * time.Millisecond),
 			EnableCompression: true,
 		},
 	}
@@ -285,19 +284,18 @@ func TestE2EFullChain(t *testing.T) {
 		return len(findSamples(recv.allSamples(t), "foo_metric", address)) > n1
 	})
 
-	// Removing the target stops its loop and marks the series stale.
+	// Removing the target stops its loop: no further samples for the
+	// series. (No staleness markers are emitted; receivers fall back to
+	// their query-side lookback window.)
 	pool.Sync(nil)
-	waitFor(t, "staleness markers", func() bool {
-		for _, s := range findSamples(recv.allSamples(t), "foo_metric", address) {
-			if math.Float64bits(s.value) == math.Float64bits(sink.StaleNaN) {
-				return true
-			}
-		}
-		return false
-	})
+	n2 := len(findSamples(recv.allSamples(t), "foo_metric", address))
+	time.Sleep(300 * time.Millisecond)
+	if got := len(findSamples(recv.allSamples(t), "foo_metric", address)); got > n2 {
+		t.Fatalf("samples for the removed target kept growing: %d -> %d", n2, got)
+	}
 
-	// Shutdown without staleness: no new samples after Stop.
-	pool.Stop(false)
+	// Shutdown: no new samples after Stop.
+	pool.Stop()
 	sd.Close(context.Background())
 
 	// Poll a moment and confirm the receiver stops growing.
@@ -444,7 +442,7 @@ func TestE2EZstdScrape(t *testing.T) {
 		return false
 	})
 
-	pool.Stop(false)
+	pool.Stop()
 	sd.Close(context.Background())
 }
 
@@ -535,7 +533,7 @@ func TestE2EZstdNotEnabled(t *testing.T) {
 		t.Fatalf("foo_metric samples = %d, want 0 (zstd must not reach the parser)", len(got))
 	}
 
-	pool.Stop(false)
+	pool.Stop()
 	sd.Close(context.Background())
 }
 
@@ -642,6 +640,6 @@ remote_write:
 		}
 	}
 
-	pool.Stop(false)
+	pool.Stop()
 	sd.Close(context.Background())
 }
