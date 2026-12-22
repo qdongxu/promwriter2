@@ -10,10 +10,6 @@ import (
 	"promwriter/internal/parser"
 )
 
-// clockLaneBatchBytes is the clock lane's batch byte threshold; one /-/clock
-// scrape carries one series, so the threshold never binds.
-const clockLaneBatchBytes = 64
-
 // ClockLane is the dedicated egress for the injected promwriter-clock job:
 // series are sent immediately — one request per flushed series, single
 // transport attempt, no queue, no circuit breaker, no clock gate — so
@@ -48,7 +44,7 @@ func NewClockLane(cfg *config.RemoteWriteConfig, metrics *observation.Metrics, l
 	)
 	return &ClockLane{
 		client:  client,
-		batcher: newBatcher(1, clockLaneBatchBytes, newMetadataCache()),
+		batcher: newBatcher(newMetadataCache()),
 		logger:  logger,
 	}, nil
 }

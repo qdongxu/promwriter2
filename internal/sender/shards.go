@@ -3,7 +3,6 @@ package sender
 import (
 	"context"
 	"log/slog"
-	"math/rand/v2"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -176,7 +175,7 @@ func newShard(idx int, cfg *config.RemoteWriteConfig, client *Client, clock *Clo
 		queue:        make(chan parser.Series, slowBudget),
 		client:       client,
 		clock:        clock,
-		batch:        newBatcher(cfg.Batch.Samples, cfg.Batch.Bytes, newMetadataCache()),
+		batch:        newBatcher(newMetadataCache()),
 		cfg:          cfg,
 		dm:           dm,
 		logger:       logger,
@@ -275,14 +274,6 @@ func (sh *shard) stop() { close(sh.stopCh) }
 func (sh *shard) run(wg *sync.WaitGroup) {
 	defer wg.Done()
 
-	// Jittered flush ticker: randomizes the flush phase per shard.
-	period := time.Duration(sh.cfg.Batch.FlushInterval)
-	if j := time.Duration(sh.cfg.Batch.FlushJitter); j > 0 {
-		period += time.Duration(rand.Int64N(int64(j)))
-	}
-	ticker := time.NewTicker(period)
-	defer ticker.Stop()
-
 	// Probe ticker (open state): how often the remote is tested.
 	probePeriod := time.Duration(sh.cfg.Retry.ProbeInterval)
 	if probePeriod <= 0 {
@@ -298,7 +289,6 @@ func (sh *shard) run(wg *sync.WaitGroup) {
 			select {
 			case <-probeTicker.C:
 				sh.probe()
-			case <-ticker.C: // drain closed-state ticks
 			case <-sh.stopCh:
 				sh.drainAndFlush()
 				return
@@ -307,36 +297,67 @@ func (sh *shard) run(wg *sync.WaitGroup) {
 		}
 		select {
 		case series := <-sh.queue:
-			// Drain-as-much-as-possible: the pop loop keeps taking while
-			// the queue has items, flushing at the batch thresholds, so a
-			// send cycle empties the queue up to those caps (or the queue
-			// max) — freeing admission room quickly for backpressured
-			// producers.
-			sh.pending.Add(-int64(len(series.Samples) + len(series.Histogram)))
-			// Residue enqueued before the gate closed: discard, never send.
-			if !sh.clock.allowed() {
-				sh.dm.AddDrop("clock_skew", float64(len(series.Samples)+len(series.Histogram)))
-				continue
-			}
-			sh.batch.Add(series)
-			if sh.batch.ShouldFlush() {
-				ok, _ := sh.flush(context.Background())
-				sh.afterFlush(ok)
-			}
-		case <-ticker.C:
-			if !sh.clock.allowed() {
-				// Gated: discard batched and queued data, keep draining.
-				sh.dropAll("clock_skew")
-				continue
-			}
-			if !sh.batch.Empty() {
-				ok, _ := sh.flush(context.Background())
-				sh.afterFlush(ok)
+			// Drain to empty, then one request: the queue is the only
+			// batch buffer — its budget caps the request size and the
+			// send duration paces the loop, freeing admission room for
+			// backpressured producers as fast as the remote allows.
+			if sh.accept(series) {
+				sh.drainAndSend()
 			}
 		case <-probeTicker.C: // drain open-state ticks
 		case <-sh.stopCh:
 			// Drain what is already queued, then a final flush.
 			sh.drainAndFlush()
+			return
+		}
+	}
+}
+
+// accept consumes one popped series: pending accounting, the clock gate,
+// and the batch buffer. When the gate closed it discards the series and
+// everything still batched or queued (clock_skew) and returns false.
+func (sh *shard) accept(series parser.Series) bool {
+	sh.pending.Add(-int64(len(series.Samples) + len(series.Histogram)))
+	// Residue enqueued before the gate closed: discard, never send.
+	if !sh.clock.allowed() {
+		sh.dm.AddDrop("clock_skew", float64(len(series.Samples)+len(series.Histogram)))
+		sh.dropAll("clock_skew")
+		return false
+	}
+	sh.batch.Add(series)
+	return true
+}
+
+// ship sends the accumulated batch as one request; gated data is
+// discarded instead of sent.
+func (sh *shard) ship() {
+	if !sh.clock.allowed() {
+		sh.dropAll("clock_skew")
+		return
+	}
+	if !sh.batch.Empty() {
+		ok, _ := sh.flush(context.Background())
+		sh.afterFlush(ok)
+	}
+}
+
+// drainAndSend drains the queue without blocking and ships everything
+// drained as one request: the queue is the only batch buffer, its slow
+// budget caps the request, and the queue-empty moment is the flush
+// trigger — no timers, no thresholds, the send duration paces the loop.
+func (sh *shard) drainAndSend() {
+	// Drain to empty: the worker's pop rate far exceeds any arrival rate,
+	// so the queue empties and everything ships in one request. Scrapes
+	// leave inter-round gaps that guarantee the queue drains.
+	for {
+		select {
+		case series := <-sh.queue:
+			if !sh.accept(series) {
+				return
+			}
+		default:
+			// Queue drained: ship the batch now.
+			sh.ship()
 			return
 		}
 	}

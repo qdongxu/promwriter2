@@ -40,11 +40,6 @@ remote_write:
   url: http://prom:9090/api/v1/write
   headers:
     X-Custom: v1
-  batch:
-    samples: 500
-    bytes: 1048576
-    flush_interval: 2s
-    flush_jitter: 200ms
   shards: 2
   retry:
     attempts: 5
@@ -118,9 +113,6 @@ func TestLoadFullConfig(t *testing.T) {
 	if rw.Headers["X-Custom"] != "v1" {
 		t.Errorf("rw header = %q", rw.Headers["X-Custom"])
 	}
-	if rw.Batch.Samples != 500 {
-		t.Errorf("batch samples = %d, want 500", rw.Batch.Samples)
-	}
 	if rw.Shards != 2 {
 		t.Errorf("shards = %d, want 2", rw.Shards)
 	}
@@ -166,12 +158,6 @@ remote_write:
 	}
 	if rw.Queue.MaxPendingSamples != 10000 {
 		t.Errorf("rw queue max_pending_samples default = %d", rw.Queue.MaxPendingSamples)
-	}
-	if rw.Batch.Samples != 2000 || rw.Batch.Bytes != 4<<20 {
-		t.Errorf("rw batch defaults = %d/%d", rw.Batch.Samples, rw.Batch.Bytes)
-	}
-	if rw.Batch.FlushInterval != model.Duration(5*time.Second) {
-		t.Errorf("rw flush interval default = %v", rw.Batch.FlushInterval)
 	}
 	if rw.Retry.Attempts != 3 {
 		t.Errorf("rw retry attempts default = %d", rw.Retry.Attempts)
@@ -331,24 +317,6 @@ remote_write:
 		t.Fatal("parsed metric relabel configs is nil")
 	}
 }
-
-func TestBatchJitterValidation(t *testing.T) {
-	_, err := LoadBytes([]byte(`
-scrape_configs:
-  - job_name: j1
-    static_configs:
-      - targets: ["a:1"]
-remote_write:
-  url: http://x/api/v1/write
-  batch:
-    flush_interval: 1s
-    flush_jitter: 2s
-`))
-	if err == nil || !strings.Contains(err.Error(), "flush_jitter") {
-		t.Fatalf("err = %v, want flush_jitter > flush_interval error", err)
-	}
-}
-
 // TestExampleYAMLLoads keeps the shipped example config in sync with the
 // loader: it must parse, compile relabel rules and pass validation as-is.
 func TestExampleYAMLLoads(t *testing.T) {
@@ -900,8 +868,6 @@ remote_write:
   - name: backup
     url: http://b:9090/api/v1/write
     timeout: 45s
-    batch:
-      samples: 500
 clock_check:
   threshold: 2m
   interval: 10s
@@ -928,9 +894,6 @@ clock_check:
 	}
 	if second.Timeout != model.Duration(45*time.Second) {
 		t.Errorf("entry 1 timeout = %v, want 45s", second.Timeout)
-	}
-	if second.Batch.Samples != 500 {
-		t.Errorf("entry 1 batch.samples = %d, want 500", second.Batch.Samples)
 	}
 	if cfg.ClockCheck == nil || cfg.ClockCheck.Threshold != model.Duration(2*time.Minute) {
 		t.Errorf("top-level clock_check.threshold = %v, want 2m", cfg.ClockCheck.Threshold)

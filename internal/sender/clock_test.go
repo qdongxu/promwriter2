@@ -593,8 +593,6 @@ func TestGatedProbeDropsWithoutSending(t *testing.T) {
 
 func TestShardRunDropsQueuedWhileGated(t *testing.T) {
 	cfg := rwCfg("http://127.0.0.1:1/api/v1/write", func(c *config.RemoteWriteConfig) {
-		c.Batch.FlushInterval = model.Duration(40 * time.Millisecond)
-		c.Batch.FlushJitter = 0
 	})
 	metrics := newTestMetrics()
 	dm := destMetrics(metrics)

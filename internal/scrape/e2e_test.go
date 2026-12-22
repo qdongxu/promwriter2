@@ -159,12 +159,7 @@ func TestE2EFullChain(t *testing.T) {
 		Timeout: model.Duration(2 * time.Second),
 		Shards:  1,
 		Queue:   config.QueueConfig{MaxPendingSamples: 256},
-		Batch: config.BatchConfig{
-			Samples:       1, // flush after every Add
-			Bytes:         4 << 20,
-			FlushInterval: model.Duration(50 * time.Millisecond),
-		},
-		Retry: config.RetryConfig{Attempts: 2, MinBackoff: model.Duration(10 * time.Millisecond), MaxBackoff: model.Duration(50 * time.Millisecond)},
+		Retry:   config.RetryConfig{Attempts: 2, MinBackoff: model.Duration(10 * time.Millisecond), MaxBackoff: model.Duration(50 * time.Millisecond)},
 	}
 	sd, err := sender.New(rwCfg, nil, metrics, slog.Default())
 	if err != nil {
@@ -349,12 +344,7 @@ func TestE2EZstdScrape(t *testing.T) {
 		Timeout: model.Duration(2 * time.Second),
 		Shards:  1,
 		Queue:   config.QueueConfig{MaxPendingSamples: 256},
-		Batch: config.BatchConfig{
-			Samples:       1, // flush after every Add
-			Bytes:         4 << 20,
-			FlushInterval: model.Duration(50 * time.Millisecond),
-		},
-		Retry: config.RetryConfig{Attempts: 2, MinBackoff: model.Duration(10 * time.Millisecond), MaxBackoff: model.Duration(50 * time.Millisecond)},
+		Retry:   config.RetryConfig{Attempts: 2, MinBackoff: model.Duration(10 * time.Millisecond), MaxBackoff: model.Duration(50 * time.Millisecond)},
 	}
 	sd, err := sender.New(rwCfg, nil, metrics, slog.Default())
 	if err != nil {
@@ -470,12 +460,7 @@ func TestE2EZstdNotEnabled(t *testing.T) {
 		Timeout: model.Duration(2 * time.Second),
 		Shards:  1,
 		Queue:   config.QueueConfig{MaxPendingSamples: 256},
-		Batch: config.BatchConfig{
-			Samples:       1,
-			Bytes:         4 << 20,
-			FlushInterval: model.Duration(50 * time.Millisecond),
-		},
-		Retry: config.RetryConfig{Attempts: 2, MinBackoff: model.Duration(10 * time.Millisecond), MaxBackoff: model.Duration(50 * time.Millisecond)},
+		Retry:   config.RetryConfig{Attempts: 2, MinBackoff: model.Duration(10 * time.Millisecond), MaxBackoff: model.Duration(50 * time.Millisecond)},
 	}
 	sd, err := sender.New(rwCfg, nil, metrics, slog.Default())
 	if err != nil {
@@ -577,11 +562,6 @@ remote_write:
 		t.Fatalf("LoadBytes: %v", err)
 	}
 	// Fast flushing for the test; the clock monitor stays nil (ungated).
-	cfg.RemoteWrite[0].Batch = config.BatchConfig{
-		Samples:       1,
-		Bytes:         4 << 20,
-		FlushInterval: model.Duration(50 * time.Millisecond),
-	}
 
 	address := strings.TrimPrefix(exp.URL, "http://")
 	if err := cfg.InjectClockJob(address); err != nil {

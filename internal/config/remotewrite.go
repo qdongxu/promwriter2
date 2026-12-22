@@ -49,7 +49,7 @@ type RemoteWriteConfig struct {
 	// Shards is the number of per-shard queues; series are mapped by label
 	// hash so each series always travels the same shard, preserving
 	// per-series order. Each shard keeps one request in flight at a time,
-	// so drain throughput scales with shards x batch.samples / request
+	// so drain throughput scales with shards (one request per drain)
 	// latency. Default 1, sized for agents scraping a handful of targets
 	// (node_exporter class); raise to 4 for cluster-scale targets
 	// (kubernetes/cAdvisor) or high-latency receivers. Max 128.
@@ -57,9 +57,6 @@ type RemoteWriteConfig struct {
 
 	// Queue is the in-memory queue settings.
 	Queue QueueConfig `yaml:"queue,omitempty"`
-
-	// Batch controls when a shard flushes its accumulation buffer.
-	Batch BatchConfig `yaml:"batch,omitempty"`
 
 	// Retry controls the retry behavior for retryable failures
 	// (5xx, 429, network errors).
@@ -145,21 +142,6 @@ type QueueConfig struct {
 	MaxPendingSamples int `yaml:"max_pending_samples,omitempty"`
 }
 
-// BatchConfig controls batch flushing.
-type BatchConfig struct {
-	// Samples is the per-request sample threshold. Default 2000.
-	Samples int `yaml:"samples,omitempty"`
-	// Bytes is the per-request size estimate threshold (uncompressed).
-	// Default 4 MiB.
-	Bytes int `yaml:"bytes,omitempty"`
-	// FlushInterval is the maximum delay before a non-empty batch is sent.
-	// Default 5s.
-	FlushInterval model.Duration `yaml:"flush_interval,omitempty"`
-	// FlushJitter randomizes the flush phase per shard, up to this duration.
-	// Default 1s.
-	FlushJitter model.Duration `yaml:"flush_jitter,omitempty"`
-}
-
 // RetryConfig controls retries.
 type RetryConfig struct {
 	// Attempts is the total number of attempts (including the first).
@@ -185,18 +167,6 @@ func (c *RemoteWriteConfig) applyDefaults() {
 	}
 	if c.Queue.MaxPendingSamples <= 0 {
 		c.Queue.MaxPendingSamples = 10000
-	}
-	if c.Batch.Samples <= 0 {
-		c.Batch.Samples = 2000
-	}
-	if c.Batch.Bytes <= 0 {
-		c.Batch.Bytes = 4 << 20
-	}
-	if c.Batch.FlushInterval <= 0 {
-		c.Batch.FlushInterval = model.Duration(5 * time.Second)
-	}
-	if c.Batch.FlushJitter <= 0 {
-		c.Batch.FlushJitter = model.Duration(1 * time.Second)
 	}
 	if c.Retry.Attempts <= 0 {
 		c.Retry.Attempts = 3
@@ -265,12 +235,6 @@ func (c *RemoteWriteConfig) validate() error {
 	}
 	if c.Shards > 128 {
 		return fmt.Errorf("remote_write.shards must be at most 128")
-	}
-	if c.Batch.Samples <= 0 || c.Batch.Bytes <= 0 {
-		return fmt.Errorf("remote_write.batch.samples and remote_write.batch.bytes must be positive")
-	}
-	if c.Batch.FlushJitter > c.Batch.FlushInterval {
-		return fmt.Errorf("remote_write.batch.flush_jitter must not exceed flush_interval")
 	}
 	if c.Queue.MaxPendingSamples < 256 {
 		return fmt.Errorf("remote_write.queue.max_pending_samples must be at least 256")

@@ -170,10 +170,10 @@ socket ──► gzip.Reader/zstd.Decoder ──► bufio 窗口(256KB) ──�
 
 ### 4.7 internal/sender —— RW2 发送端（内建，无降级）
 
-- **多目的地扇出（`fanout.go`，sink 的出口边界）**：`remote_write` 为目的地列表（D 个），每个目的地独立拥有整套发送设施——`Sender`（shard 队列、熔断器、Client、认证、Batcher 全部独立，互不影响），不存在主次。sink 将 flush 出的每条 series 交给 `Fanout`，扇出为**水位带准入**：第一阶段对每个目的地执行 `TryAdd`（非阻塞，`queue.max_pending_samples` 为正常准入线，有余量即接纳、微秒级返回）；只要任一目的地接纳（数据已有宿主），被拒者转入慢线（2× 预算）重试一次，仍满即显式弃置该目的地本条（计 `queue_full{destination}`，不拖慢生产者）；熔断打开/时钟门控关闭为终局拒收、就地计数。全部目的地的正常准入线同时满（无宿主）→ 背压：暂停流式解析，20ms 轮询任一腾位即恢复，上限为本轮剩余预算（`scrape_timeout − 已耗时`）；到点丢弃当轮（Rollback，计 `scrape_rollback`，up=0）。无截止点的上下文（up=0 健康序列的池级 ctx）不走背压，直接逐目的地显式弃置。判定逐条按瞬时水位，无持久慢目的地状态；恢复即水位被 worker 排空回 1× 线下。`Fanout.Add` 返回值为各目的地的逻辑与。目的地的内存、丢弃、熔断、耗时全部按 `destination` 标签分维度可观测。目的地数量建议 ≤4（时钟旁路的同步扇出占抓取预算，见下）。
-- `shards.go`：每目的地 N 个 shard（`shards`，默认 1），每个为水位带预算队列 + 单 worker 串行尽力排空发送（每次发送排空队列或读到批阈值）。分片函数为 `fnv64(最终 labels) % N`——同一 series 恒定映射到同一 shard，series 内样本顺序由此保证（规范要求），不同 series 并行。每个 shard 同一时刻仅一个在途请求，排水吞吐 ≈ `shards × batch.samples ÷ 单请求延迟`；默认 1 面向少量目标（node_exporter 量级）的 agent，集群级目标（kubernetes/cAdvisor）或高延迟接收端应配 4。队列元素为 series（一组标签加该轮抓取中它的样本），预算按**样本数**计（`queue.max_pending_samples`，默认每 shard 10000）；水位带下队列是唯一吸收层：正常准入线为 1×，慢模式（别处已有宿主时）放开至 2×（chan 预建 2× 槽位），故该值构成本目的地与负载无关的常驻内存地板，多样本 series 由原子计数约束内存上界。
+- **多目的地扇出（`fanout.go`，sink 的出口边界）**：`remote_write` 为目的地列表（D 个），每个目的地独立拥有整套发送设施——`Sender`（shard 队列、熔断器、Client、认证全部独立，互不影响），不存在主次。sink 将 flush 出的每条 series 交给 `Fanout`，扇出为**水位带准入**：第一阶段对每个目的地执行 `TryAdd`（非阻塞，`queue.max_pending_samples` 为正常准入线，有余量即接纳、微秒级返回）；只要任一目的地接纳（数据已有宿主），被拒者转入慢线（2× 预算）重试一次，仍满即显式弃置该目的地本条（计 `queue_full{destination}`，不拖慢生产者）；熔断打开/时钟门控关闭为终局拒收、就地计数。全部目的地的正常准入线同时满（无宿主）→ 背压：暂停流式解析，20ms 轮询任一腾位即恢复，上限为本轮剩余预算（`scrape_timeout − 已耗时`）；到点丢弃当轮（Rollback，计 `scrape_rollback`，up=0）。无截止点的上下文（up=0 健康序列的池级 ctx）不走背压，直接逐目的地显式弃置。判定逐条按瞬时水位，无持久慢目的地状态；恢复即水位被 worker 排空回 1× 线下。`Fanout.Add` 返回值为各目的地的逻辑与。目的地的内存、丢弃、熔断、耗时全部按 `destination` 标签分维度可观测。目的地数量建议 ≤4（时钟旁路的同步扇出占抓取预算，见下）。
+- `shards.go`：每目的地 N 个 shard（`shards`，默认 1），每个为水位带预算队列 + 单 worker 串行尽力排空发送（每次发送排空队列或读到批阈值）。分片函数为 `fnv64(最终 labels) % N`——同一 series 恒定映射到同一 shard，series 内样本顺序由此保证（规范要求），不同 series 并行。每个 shard 同一时刻仅一个在途请求，排水吞吐自适应：请求大小=排空时队列内容，节奏=单请求延迟；默认 1 面向少量目标（node_exporter 量级）的 agent，集群级目标（kubernetes/cAdvisor）或高延迟接收端应配 4。队列元素为 series（一组标签加该轮抓取中它的样本），预算按**样本数**计（`queue.max_pending_samples`，默认每 shard 10000）；水位带下队列是唯一吸收层：正常准入线为 1×，慢模式（别处已有宿主时）放开至 2×（chan 预建 2× 槽位），故该值构成本目的地与负载无关的常驻内存地板，多样本 series 由原子计数约束内存上界。
 - **队列语义（水位带：有宿主立即弃，无宿主背压）**：
-  - **有宿主（≥1 目的地正常接纳）→ 立即弃置该目的地本条（fail fast）**：入队非阻塞，慢线 2× 预算尽即显式弃置（计 `queue_full`），生产者（抓取循环）不因任何慢目的地减速。默认 1 shard：正常准入线 1 万样本、慢线至多 2 万（≈ 4-6MB 瞬时内存）吸收常规突发与短时排水慢；突发型大目标（如 kube-state-metrics 单轮 20-30MB ≈ 20 万样本）超出慢线时按 `queue_full` 弃置（快照语义：已计数、可观测），如需整体吸收须显式调高分片与预算（k8s 画像 4 shard × 50000，容量 40 万样本 ≈ 80-100MB 瞬时内存），并同步调大 `batch.samples`（如 10000）。
+  - **有宿主（≥1 目的地正常接纳）→ 立即弃置该目的地本条（fail fast）**：入队非阻塞，慢线 2× 预算尽即显式弃置（计 `queue_full`），生产者（抓取循环）不因任何慢目的地减速。默认 1 shard：正常准入线 1 万样本、慢线至多 2 万（≈ 4-6MB 瞬时内存）吸收常规突发与短时排水慢；突发型大目标（如 kube-state-metrics 单轮 20-30MB ≈ 20 万样本）超出慢线时按 `queue_full` 弃置（快照语义：已计数、可观测），如需整体吸收须显式调高分片与预算（k8s 画像 4 shard × 50000，容量 40 万样本 ≈ 80-100MB 瞬时内存），。
   - **无宿主（全部目的地正常线满）→ 背压**：暂停流式解析、等待任一腾位，上限本轮剩余预算；到点丢弃当轮。**环境故障（熔断打开）→ fail fast**：门控拒收终局就地计数（`breaker_open`），不积压、不阻塞、不参与背压。
 - **熔断器（per shard）**：连续 2 次 flush 未被 2xx 确认即打开——清空队列与在途批（计入 `breaker_open`），停止常规 flush 与入队。此后每 `retry.probe_interval`（默认 2s）探测一次：有积压数据时打批发送；无数据时发送空请求探活（Prometheus 对空写返回 2xx）。空探活为必要设计：fail fast 丢弃使队列持续为空，恢复探测不能依赖新数据流入。探测成功即关闭熔断恢复正常，失败即丢弃。**fail fast 加探测恢复**：中断期间零积压、不对远端形成突发压力；对 out-of-order 拒绝场景可自愈——远端一旦接受探测即恢复，后续数据时间戳必然新于中断前。
 - `clock.go`：**时钟检查（顶层键 `clock_check`，与 `remote_write` 平级，默认开启）与全局发送门控**。动机：虚机快照还原后本地时钟在启动阶段漂移、系统校准完成后恢复，该窗口内以漂移时间戳推送，轻则降低 instant query 可见性（查询侧依赖 `--query.lookback-delta`，默认 5m），重则被远端按 out-of-order 拒绝（Prometheus 默认 `--tsdb.out-of-order-time-window=0` 拒绝时钟回退样本）。机制为**以周期测量代替固定启动延迟（start_delay）**：测量收敛即恢复发送，无需按最坏情况盲等。monitor 为全局单例（每管线一个，全部目的地共享同一门控），持有 N 个探测端点（每目的地条目的 URL 与已解析认证头），每 `clock_check.interval`（默认 30s）执行一个探测周期：按轮转顺序逐目的地探测（轮转起点逐周期移动，死接收端不固定占用首探位），**取首个成功读数为当前偏差**——前提假设为各接收端时钟一致（同一 NTP 基础设施），测谁等价；一个周期内全部探测失败记为一次失败周期，连续 2 个失败周期进入 UNKNOWN。单次探测为 HEAD（响应无 Date 头则改发 GET 一次，覆盖部分服务对 HEAD 不回 Date 的实现），读取响应 Date 头计算 `skew = 服务器时间 − 本地接收时刻 + rtt/2`（正值 = 本地慢；Date 头粒度 1s，测量误差上限 ≈ rtt/2 + 1s，相对 5m 阈值可忽略）。任何 HTTP 状态码（404/405/401 等）只要有可解析的 Date 头即视为探测成功——探测只读取时间，不涉及写路径语义。门控三态：
@@ -189,9 +189,9 @@ socket ──► gzip.Reader/zstd.Decoder ──► bufio 窗口(256KB) ──�
 - 偏差上报链路（`clock.go` 快照 + `config/inject.go` 注入 + `sender/lane.go` 旁路，门控关闭期间唯一流出数据）：
   - **快照**：monitor 在每次成功探测后持有 `promwriter_clock_deviation_seconds` 的值（**绝对值**，方向只写入日志）与该次服务端时间戳；进程暴露 `/-/clock` 端点（text 0.0.4 格式，HELP/TYPE 恒在，首测成功前无样本行）。探测连续失败期间快照冻结（值与时间戳不变）。
   - **注入**：config 层经 `InjectClockJob` 追加内置抓取作业 `promwriter-clock`（job_name 保留，注入先于 finalize，用户配置同名作业被既有重复检查拒绝）：metrics_path `/-/clock`、抓取周期 = `clock_check.interval`、静态目标为归一化后的本机 `-http.listen` 地址（前缀 `:` 补 `localhost`）、`honor_timestamps: true`。appender 因此保留样本自带的服务端时间戳——本地时钟跳变不影响该序列的时序。`clock_check` 下的 `labels`（→ 静态组标签，语义同 `static_configs[].labels`）、`relabel_configs`（→ `RelabelConfigs`/`ParsedRelabelConfigs`）与 `metric_relabel_configs`（→ `MetricRelabelConfigs`/`ParsedMetricRelabelConfigs`）复制到注入作业的同名字段，由与普通作业相同的解码器（load.go 的 VM 手术路径）与执行路径（BuildTargets、pool metric relabel）处理——语法与语义完全同构；自定义入口收敛于 `clock_check`，scrape_configs 不开放该作业名的用户声明。
-  - **旁路**：该作业的 pool 在管线构建时改挂独立 sink——`ClockLaneFanout` 持每目的地一条 `ClockLane`（复用 Client 与 Batcher，attempts=1）**同步顺序直推全部目的地**——不排队、不受门控、不经扇出合并（lane 无队列概念；总时长受抓取上下文界定，scrape timeout ≤ interval），标签注入（job/instance/external_labels/metric_relabel）与业务指标完全同一机制。发送失败即丢弃并记日志，不计数：重试语义由抓取周期承载（下一轮以新快照重试）。探测与抓取同周期、相位独立漂移，接收端偶发收到同 (时间戳, 值) 重复样本，TSDB 按 no-op 处理。门控关闭期间各目的地仍收到该序列，门控状态在任一端可观测。
+  - **旁路**：该作业的 pool 在管线构建时改挂独立 sink——`ClockLaneFanout` 持每目的地一条 `ClockLane`（复用 Client，attempts=1）**同步顺序直推全部目的地**——不排队、不受门控、不经扇出合并（lane 无队列概念；总时长受抓取上下文界定，scrape timeout ≤ interval），标签注入（job/instance/external_labels/metric_relabel）与业务指标完全同一机制。发送失败即丢弃并记日志，不计数：重试语义由抓取周期承载（下一轮以新快照重试）。探测与抓取同周期、相位独立漂移，接收端偶发收到同 (时间戳, 值) 重复样本，TSDB 按 no-op 处理。门控关闭期间各目的地仍收到该序列，门控状态在任一端可观测。
   - **安全不变量**：旁路仅服务内置作业，不存在用户可配的旁路开关——用户 job 无法获得门控豁免，非 OK 门控期间主发送路径全丢弃的语义保持纯净。
-- `batch.go`：每请求独立 `writev2.SymbolsTable`（`SymbolizeLabels` 自动去重、首元素空串、labels 字典序——规范 MUST）；float 与 histogram 拆分为不同 TimeSeries（规范 MUST NOT 混装）；批内按系列归并排序；samples 按时间戳升序（规范 MUST）。flush 触发三条件（任一满足）：样本数（默认 2000）/ 序列化估算字节（默认 4MiB）/ `flush_interval + rand[0, flush_jitter)`。
+- `batch.go`：每请求独立 `writev2.SymbolsTable`（`SymbolizeLabels` 自动去重、首元素空串、labels 字典序——规范 MUST）；float 与 histogram 拆分为不同 TimeSeries（规范 MUST NOT 混装）；批内按系列归并排序；samples 按时间戳升序（规范 MUST）。无大小阈值——排空即发：队列是唯一批缓冲，请求大小=排空时队列内容，节奏=单请求延迟。
 - `client.go`：单次 POST = snappy(protobuf) body + 四个保留头：
   - `Content-Type: application/x-protobuf;proto=io.prometheus.write.v2.Request`
   - `Content-Encoding: snappy`
@@ -216,9 +216,7 @@ socket ──► gzip.Reader/zstd.Decoder ──► bufio 窗口(256KB) ──�
 | # | 控制点 | 配置项 | 默认值 | 机制 |
 |---|---|---|---|---|
 | ① | 推送超时 | `remote_write[].timeout` | 30s | 单个 HTTP POST 的 context 超时；超时按网络错误进入重试矩阵 |
-| ② | 批量大小 | `remote_write[].batch.samples` / `batch.bytes` / `batch.flush_interval` / `batch.flush_jitter` | 2000 样本 / 4MiB / 5s / 1s | 三条件任一满足即 flush，见 §4.7 |
 | ③ | 拉取打散 | 零配置（由 `scrape_interval` 隐含） | 自动 | 内建 offset：`fnv64a(hostname ‖ labels)` 决定目标在 interval 内的相位，大目标天然错峰；跨周期稳定 |
-| ④ | 推送并发 | `remote_write[].shards` + `batch.flush_jitter` | 1 | shard 数为并发 HTTP 请求数上限；flush_jitter 防止多 shard 同拍共振 |
   5. 队列水位带：正常准入线 `queue.max_pending_samples`（默认 10000），慢模式（别处已有宿主）至多 2×；无宿主背压由本轮剩余预算界定，任何目的地不拖慢生产者。
 
     - `queue.max_pending_samples`：每分片样本数预算。正常准入线为此值（1×）；慢模式（别处已有宿主时）放开至 2×；chan 按 2× 预建槽位。
@@ -231,13 +229,11 @@ socket ──► gzip.Reader/zstd.Decoder ──► bufio 窗口(256KB) ──�
 |---|---|---|
 | `shards` | 1 | 4 |
 | `queue.max_pending_samples` | 10000 | 50000 |
-| `batch.samples` | 2000 | 10000 |
-| `batch.bytes` | 4MiB | 8MiB |
 | 队列常驻地板/目的地 | ~1MB | ~20MB |
 | 突发吸收容量/目的地 | 1 万样本 | 20 万样本 |
 | 适用输入速率 | <1k 样本/s | 1k–20k 样本/s |
 
-判定依据：单分片排水上限 ≈ `batch.samples ÷ 单请求延迟`（本地接收端 RTT ~0.1s 时精简画像约 20k 样本/s 的理论上限，含重试与 flush 间隔后按 10 倍余量取 1k 样本/s）；`batch.samples` 提高仅影响突发切批粒度（低速率下 flush_interval 恒先触发，行为不变），k8s 画像同时调大 `batch.bytes` 以避免肥标签（~600B/序列）在 ~7k 样本处提前触发字节阈值。
+判定依据：单分片排水上限 ≈ `请求大小 ÷ 单请求延迟`（请求大小=排空时队列内容，本地 RTT ~0.1s 时吞吐自适应）样本/s）；`
 
 ---
 
@@ -324,11 +320,6 @@ remote_write:                        # 目的地列表（每条目独立生效�
                                                 # bearer_token / bearer_token_file /
                                                 # basic_auth / authorization
     timeout: 30s                     # ① 推送超时
-    batch:
-      samples: 2000                  # ② 批量：样本数
-      bytes: 4MiB                    # ② 批量：字节
-      flush_interval: 5s
-      flush_jitter: 1s               # ④ 推送打散
     shards: 1                        # ④ 推送并发（默认；集群级目标或高延迟接收端配 4）
     queue:
       max_pending_samples: 10000   # 正常准入线（1×）；慢模式至多 2×；chan 预建 2× 槽位
@@ -413,9 +404,9 @@ promwriter/                           # module promwriter（二进制名与 modu
 │   ├── sink/
 │   │   └── appender.go               # 水位线 + honor 合并 + metric relabel + limits + external
 │   ├── sender/
-│   │   ├── shards.go                 # fnv64 分片 + 水位带预算队列（1×/2× 准入线；显式弃置计数）+ 熔断 + jittered flush（每目的地一个 Sender）
+│   │   ├── shards.go                 # fnv64 分片 + 水位带预算队列（1×/2× 准入线；显式弃置计数）+ 熔断 + 排空即发（每目的地一个 Sender）
 │   │   ├── fanout.go                 # 扇出：阶段一 1× TryAdd / 有宿主慢线 2× / 无宿主背压（轮预算界定）；逻辑与
-│   │   ├── batch.go                  # SymbolsTable/拆条/排序/三条件/Build(snappy)
+│   │   ├── batch.go                  # SymbolsTable/拆条/排序/Build(snappy)（无大小阈值，排空即发）
 │   │   ├── client.go                 # 保留头/认证/超时/重试矩阵（控制点①④）
 │   │   ├── auth.go                   # remote_write 认证头构造
 │   │   ├── clock.go                  # 全局时钟探测（轮询各目的地，首个成功读数）/三态门控/偏差快照
